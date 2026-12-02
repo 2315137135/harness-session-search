@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
@@ -18,8 +18,9 @@ test(
     const temp = await mkdtemp(join(tmpdir(), "sess windows 中文 & "));
     t.after(() => rm(temp, { recursive: true, force: true }));
     const bin = join(temp, "npm bin");
-    await mkdir(bin);
-    const script = join(bin, "codex.mjs");
+    const fixture = join(temp, "codex fixture");
+    await mkdir(fixture);
+    const script = join(fixture, "codex.mjs");
     const thread = {
       id: "windows-codex-fixture",
       preview: "Windows history",
@@ -29,7 +30,7 @@ test(
     };
     await writeFile(
       script,
-      `
+      `#!/usr/bin/env node
     import {createInterface} from 'node:readline';
     if (process.argv[2] === 'resume') {
       process.stdout.write(JSON.stringify(process.argv.slice(2)));
@@ -53,8 +54,32 @@ test(
   `,
     );
     await writeFile(
-      join(bin, "codex.cmd"),
-      `@ECHO off\r\n"${process.execPath}" "%~dp0\\codex.mjs" %*\r\n`,
+      join(fixture, "package.json"),
+      JSON.stringify({
+        name: "sess-codex-fixture",
+        version: "0.0.0",
+        bin: { codex: "codex.mjs" },
+      }),
+    );
+    const execute = promisify(execFile);
+    assert.ok(process.env.npm_execpath, "Run this test through npm or npx");
+    const npm = join(dirname(process.env.npm_execpath), "npm-cli.js");
+    await execute(
+      process.execPath,
+      [
+        npm,
+        "install",
+        "--global",
+        "--prefix",
+        bin,
+        "--install-links",
+        "--offline",
+        "--ignore-scripts",
+        "--no-audit",
+        "--no-fund",
+        fixture,
+      ],
+      { timeout: 10_000 },
     );
     const env = { ...process.env };
     const pathKey =
@@ -67,7 +92,6 @@ test(
         promisify(execFile)(join(bin, "codex.cmd"), ["app-server"], { env }),
       { code: "EINVAL" },
     );
-    const execute = promisify(execFile);
     const cli = async (...args: string[]) =>
       JSON.parse(
         (
