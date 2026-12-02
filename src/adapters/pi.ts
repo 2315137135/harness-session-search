@@ -399,6 +399,55 @@ async function* sessionFiles(
 export class PiAdapter implements Adapter {
   readonly source = "pi" as const;
 
+  async lookup(
+    nativeId: string,
+    root?: string,
+  ): Promise<SessionInfo | undefined> {
+    const api = await sdk();
+    const paths: string[] = [];
+    for await (const path of sessionFiles(
+      resolve(root ?? join(api.getAgentDir(), "sessions")),
+    ))
+      paths.push(path);
+    paths.sort(
+      (a, b) =>
+        Number(basename(b).includes(nativeId)) -
+        Number(basename(a).includes(nativeId)),
+    );
+    for (const path of paths) {
+      try {
+        const header = await readHeader(path);
+        const id =
+          typeof header.id === "string" && header.id
+            ? header.id
+            : fallbackSessionId(path);
+        if (id !== nativeId) continue;
+        const stats = await stat(path);
+        return {
+          source: "pi",
+          nativeId: id,
+          title: basename(path, ".jsonl"),
+          cwd: typeof header.cwd === "string" ? header.cwd : "",
+          createdAt: time(header.timestamp) || stats.birthtimeMs,
+          updatedAt: stats.mtimeMs,
+          locator: resolve(path),
+          stamp: stamp(stats),
+          native: { ...header, path: resolve(path) },
+        };
+      } catch (error) {
+        if (
+          !(error instanceof InvalidSessionError) &&
+          (error as NodeJS.ErrnoException).code !== "ENOENT"
+        )
+          throw error;
+      }
+    }
+  }
+
+  async inspect(info: SessionInfo): Promise<SessionInfo> {
+    return { ...info, stamp: stamp(await stat(info.locator)) };
+  }
+
   async *discover(options: DiscoverOptions = {}): AsyncIterable<SessionInfo> {
     const api = await sdk();
     const root = resolve(options.root ?? join(api.getAgentDir(), "sessions"));

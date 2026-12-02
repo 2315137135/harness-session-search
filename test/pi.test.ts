@@ -16,6 +16,8 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import test, { type TestContext } from "node:test";
 import { PiAdapter } from "../src/adapters/pi.js";
+import { SessionService } from "../src/service.js";
+import { config } from "../src/config.js";
 import type { SessionInfo } from "../src/types.js";
 
 const timestamp = "2026-11-20T12:00:00.000Z";
@@ -59,6 +61,56 @@ async function fixture(t: TestContext, entries: unknown[], tail = "") {
   assert.equal(infos.length, 1);
   return { root, path, adapter, info: infos[0]! };
 }
+
+test("grep resolves exact Pi IDs and paths without duplicate loads and refreshes appended text", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "sess-pi-grep-"));
+  const path = join(root, "session.jsonl");
+  await writeFile(
+    path,
+    jsonl([header(), entry("u1", null, "user", "first marker")]),
+  );
+  const adapter = new PiAdapter();
+  const cfg = config({ dataDir: join(root, "index") });
+  cfg.roots.pi = root;
+  const service = new SessionService(cfg);
+  service.adapter = async () => adapter;
+  t.after(async () => {
+    await service.close();
+    await adapter.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  adapter.discover = async function* () {
+    throw new Error("must use exact lookup");
+  };
+  const load = adapter.load.bind(adapter);
+  let loads = 0;
+  adapter.load = async (value) => {
+    loads++;
+    return load(value);
+  };
+  const sid = `pi:${header().id}`;
+  assert.equal(
+    (await service.grep({ session: sid, pattern: "first marker" })).metrics
+      ?.matches,
+    1,
+  );
+  assert.equal(loads, 1);
+  for (const session of [sid, path])
+    assert.equal(
+      (await service.grep({ session, pattern: "first marker" })).metrics
+        ?.matches,
+      1,
+    );
+  assert.equal(loads, 1);
+  await appendFile(path, jsonl([entry("u2", "u1", "user", "appended marker")]));
+  assert.equal(
+    (await service.grep({ session: path, pattern: "appended marker" })).metrics
+      ?.matches,
+    1,
+  );
+  assert.equal(loads, 2);
+  assert.equal(await adapter.lookup("does-not-exist", root), undefined);
+});
 
 test("Pi counts every dialogue in file order and preserves original text and tool names", async (t) => {
   const call = {

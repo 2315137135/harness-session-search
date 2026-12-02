@@ -881,3 +881,65 @@ test("Codex increments use listing timestamps even when detail timestamps differ
   assert.equal((await run()).updated, 1);
   assert.equal((await run()).skipped, 1);
 });
+
+test("grep locates an exact Codex thread without listing and reloads history only when changed", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "sess-codex-grep-"));
+  const base = paginatedRpc();
+  let updatedAt = thread.updatedAt;
+  let answer = "before update";
+  const rpc = new FixtureRpc((method, params) => {
+    assert.notEqual(
+      method,
+      "thread/list",
+      "exact IDs must not scan the history inventory",
+    );
+    if (method === "thread/read") return { thread: { ...thread, updatedAt } };
+    if (method === "thread/items/list")
+      return {
+        data: [
+          {
+            turnId: "turn-1",
+            item: { id: "answer", type: "agentMessage", text: answer },
+          },
+        ],
+        nextCursor: null,
+      };
+    return base.handle(method, params);
+  });
+  const adapter = new CodexAdapter({ rpc });
+  const service = new SessionService(config({ dataDir: dir }));
+  service.adapter = async () => adapter;
+  t.after(async () => {
+    await service.close();
+    await adapter.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const grep = (pattern: string) =>
+    service.grep({ session: "codex:thread-1", pattern });
+  assert.equal((await grep("before update")).metrics?.matches, 1);
+  const loads = () =>
+    rpc.calls.filter((call) => call.method === "thread/items/list").length;
+  assert.equal(loads(), 1, "first import reads history only once");
+  assert.equal((await grep("before update")).metrics?.matches, 1);
+  assert.equal(loads(), 1, "unchanged history needs only a metadata check");
+  updatedAt++;
+  answer = "newly appended marker";
+  assert.equal((await grep(answer)).metrics?.matches, 1);
+  assert.equal(loads(), 2);
+  const calls = rpc.calls.length;
+  assert.equal(
+    (
+      await service.grep({
+        session: "codex:thread-1",
+        pattern: answer,
+        refresh: false,
+      })
+    ).metrics?.matches,
+    1,
+  );
+  assert.equal(rpc.calls.length, calls);
+  assert.equal(
+    await adapter.lookup("thread-1", "/different-project"),
+    undefined,
+  );
+});

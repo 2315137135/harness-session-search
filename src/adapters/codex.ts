@@ -357,6 +357,23 @@ export class CodexAdapter implements Adapter {
     return thread;
   }
 
+  async lookup(
+    nativeId: string,
+    root?: string,
+  ): Promise<SessionInfo | undefined> {
+    const thread = await this.threadInfo(nativeId);
+    if (root && resolve(string(thread.cwd)) !== resolve(root)) return;
+    return sessionInfo(thread);
+  }
+
+  async inspect(info: SessionInfo): Promise<SessionInfo> {
+    const thread = await this.threadInfo(info.nativeId);
+    return sessionInfo({
+      ...thread,
+      archived: thread.archived ?? info.activity === "archived",
+    });
+  }
+
   private async turns(
     info: SessionInfo,
     full: boolean,

@@ -427,6 +427,47 @@ test("regex is isolated and reports invalid patterns", async (t) => {
     /Invalid regular expression/,
   );
 });
+
+test("regex searches a long session through its last message and keeps the CPU timeout", async (t) => {
+  const s = fixture(t);
+  put(
+    s,
+    transcript("regex-long", [
+      ...Array.from({ length: 300 }, (_, i) => message(i + 1, "ordinary text")),
+      message(301, "Last marker-42"),
+    ]),
+  );
+  const result = await s.grep({
+    session: "pi:regex-long",
+    pattern: "marker-\\d+",
+    match: "regex",
+    refresh: false,
+  });
+  assert.equal(result.matches?.[0]?.messageNumber, 301);
+  put(
+    s,
+    transcript("regex-pathological", [message(1, "a".repeat(100_000) + "!")]),
+  );
+  await assert.rejects(
+    s.grep({
+      session: "pi:regex-pathological",
+      pattern: "^(a+)+$",
+      match: "regex",
+      refresh: false,
+    }),
+    /Regex exceeded 2 seconds/,
+  );
+  assert.equal(
+    (
+      await s.grep({
+        session: "pi:regex-long",
+        pattern: "Last",
+        refresh: false,
+      })
+    ).metrics?.matches,
+    1,
+  );
+});
 test("segments preserve long answer tails and avoid injected text and cross-branch joins", () => {
   const q = message(1, "我的问题", "user"),
     a = message(2, "回答\n".repeat(5000) + "final_tail_marker");

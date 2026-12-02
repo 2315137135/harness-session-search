@@ -22,6 +22,7 @@ import { segmentTranscript } from "./segments.js";
 import { Vectors } from "./vectors.js";
 import { bounded, hash, parseRef, short } from "./util.js";
 import { writerLock } from "./lock.js";
+import { RegexMatcher } from "./regex.js";
 import {
   searchResultBlock,
   searchTimeline,
@@ -351,6 +352,12 @@ export class SessionService {
     });
   }
   async resolveSession(value: string, snapshot = false): Promise<string> {
+    return (await this.resolveTarget(value, snapshot)).sid;
+  }
+  private async resolveTarget(
+    value: string,
+    snapshot = false,
+  ): Promise<{ sid: string; loaded: boolean }> {
     let target = value;
     if (target === "current") {
       const explicit = process.env.SESS_SESSION_ID;
@@ -376,13 +383,19 @@ export class SessionService {
         );
     }
     if (isAbsolute(target) && target.endsWith(".jsonl")) {
-      if (snapshot) {
-        const cached = this.store.db
-          .prepare("SELECT id FROM sessions WHERE source='pi' AND locator=?")
-          .get(target) as { id: string } | undefined;
-        if (cached) return cached.id;
-      }
+      const cached = this.store.db
+        .prepare("SELECT id FROM sessions WHERE source='pi' AND locator=?")
+        .get(target) as { id: string } | undefined;
+      if (snapshot && cached) return { sid: cached.id, loaded: false };
       const adapter = await this.adapter("pi");
+      if (
+        cached &&
+        adapter.inspect &&
+        this.store.unchanged(
+          await adapter.inspect(this.store.getInfo(cached.id)!),
+        )
+      )
+        return { sid: cached.id, loaded: true };
       const transcript = await adapter.load({
         source: "pi",
         nativeId: "",
@@ -404,17 +417,20 @@ export class SessionService {
             "",
           );
         });
-      return sessionId(transcript.info);
+      return { sid: sessionId(transcript.info), loaded: true };
     }
     if (/^(pi|codex|claude):/.test(target) && !this.store.getInfo(target)) {
       const [source, ...rest] = target.split(":");
       const nativeId = rest.join(":");
       const adapter = await this.adapter(source as Source);
       let found = false;
-      for await (const info of adapter.discover({
-        root: this.cfg.roots[source as Source],
-        ids: [nativeId],
-      })) {
+      const root = this.cfg.roots[source as Source];
+      const candidates = adapter.lookup
+        ? [await adapter.lookup(nativeId, root)].filter(
+            (info): info is SessionInfo => !!info,
+          )
+        : adapter.discover({ root, ids: [nativeId] });
+      for await (const info of candidates) {
         if (sessionId(info) !== target) continue;
         const transcript = await adapter.load(info);
         await writerLock(this.cfg.dataDir, async () => {
@@ -432,12 +448,17 @@ export class SessionService {
         break;
       }
       if (!found) throw new Error(`Session not found at source: ${target}`);
+      return { sid: target, loaded: true };
     }
-    return this.store.resolve(target);
+    return { sid: this.store.resolve(target), loaded: false };
+  }
+  private async resolveFresh(value: string, refresh = true): Promise<string> {
+    const { sid, loaded } = await this.resolveTarget(value, !refresh);
+    if (refresh && !loaded) await this.refresh(sid);
+    return sid;
   }
   async current(): Promise<Record<string, unknown>> {
-    const id = await this.resolveSession("current");
-    await this.refresh(id);
+    const id = await this.resolveFresh("current");
     const info = this.store.getInfo(id)!;
     const counts = this.store.db
       .prepare(
@@ -450,9 +471,9 @@ export class SessionService {
     const target = /^(r\.|ss1\.)/.test(value)
       ? this.store.parseReference(value).session
       : value;
-    const sid = await this.resolveSession(target, !refresh);
+    const { sid, loaded } = await this.resolveTarget(target, !refresh);
     let sourceError: string | undefined;
-    if (refresh) {
+    if (refresh && !loaded) {
       try {
         await this.refresh(sid);
       } catch (error) {
@@ -537,7 +558,10 @@ export class SessionService {
   }
   private async refresh(sid: string): Promise<void> {
     const info = this.store.getInfo(sid)!;
-    const t = await (await this.adapter(info.source)).load(info);
+    const adapter = await this.adapter(info.source);
+    if (adapter.inspect && this.store.unchanged(await adapter.inspect(info)))
+      return;
+    const t = await adapter.load(info);
     if (!this.store.unchanged(t.info))
       await writerLock(this.cfg.dataDir, async () => {
         this.store.put(
@@ -981,10 +1005,10 @@ export class SessionService {
         "Timeline include requires a message: use --turn N --include tool_calls,tool_results or a tool ref",
       );
     const r = o.ref ? this.store.parseReference(o.ref) : undefined;
-    const sid = r
-      ? this.store.resolve(r.session)
-      : await this.resolveSession(o.session ?? "", o.refresh === false);
-    if (o.refresh !== false) await this.refresh(sid);
+    const sid = await this.resolveFresh(
+      r?.session ?? o.session ?? "",
+      o.refresh !== false,
+    );
     const info = this.store.getInfo(sid)!;
     const size = this.store.sessionSize(sid);
     const header = `[${sid}] ${short(info.title, 80)}\ncwd=${info.cwd} · ${size.messages} msgs / ${formatChars(size.chars)} chars${info.parentSessionId ? ` · forked-from=${info.parentSessionId}` : ""}\n`;
@@ -1426,8 +1450,7 @@ export class SessionService {
       throw new Error("Pattern must contain 1–2000 characters");
     validateRole(o.role);
     const not = validateExclusions(o.not ?? []);
-    const sid = await this.resolveSession(o.session, o.refresh === false);
-    if (o.refresh !== false) await this.refresh(sid);
+    const sid = await this.resolveFresh(o.session, o.refresh !== false);
     const info = this.store.getInfo(sid)!;
     const parts = o.in ?? ["dialogue"];
     const max = bounded(o.maxChars, 8000, 40_000),
@@ -1474,70 +1497,78 @@ export class SessionService {
     const stream = adapter
       ? adapter.raw(info, parts)
       : this.dialogueRows(sid, o.branches);
-    for await (const m of stream) {
-      const indexed =
-        this.store.message(sid, m.nativeId) ??
-        this.store
-          .messages(sid, { after: m.seq - 1, limit: 1, branches: "all" })
-          .find((v) => v.seq === m.seq);
-      if (o.branches !== "all" && indexed && !indexed.active) continue;
-      if (o.role && m.role !== o.role) continue;
-      if (not.some((term) => m.text.toLowerCase().includes(term.toLowerCase())))
-        continue;
-      const lines = m.text.split("\n");
-      const offsets: number[] = [];
-      let offset = 0;
-      for (const line of lines) {
-        offsets.push(offset);
-        offset += line.length + 1;
-      }
-      const regexLines =
-        o.match === "regex"
-          ? await regexMatchLines(lines, o.pattern, !!o.ignoreCase)
+    const matcher =
+      o.match === "regex"
+        ? new RegexMatcher(o.pattern, !!o.ignoreCase)
+        : undefined;
+    try {
+      for await (const m of stream) {
+        const indexed = raw
+          ? (this.store.message(sid, m.nativeId) ??
+            this.store
+              .messages(sid, { after: m.seq - 1, limit: 1, branches: "all" })
+              .find((v) => v.seq === m.seq))
           : undefined;
-      for (const window of matchWindows(
-        lines,
-        (i) => (regexLines ? regexLines.has(i) : matches(lines[i]!)),
-        context,
-      )) {
-        if (ordinal++ < page.offset) continue;
-        const contextPreview = shortContext(
-          lines,
-          window,
-          Math.max(0, max - length),
-        );
-        const excerpt = contextPreview.text;
-        const reference = this.store.reference(
-          sid,
-          m.nativeId,
-          Math.min(offsets[window.hits[0]!]!, Math.max(0, m.text.length - 1)),
-          m.part,
-        );
-        const hitLines = window.hits.map((i) => i + 1);
-        const line = `#${m.seq} ${m.role} [${m.part}] hit line${hitLines.length > 1 ? "s" : ""} ${clipWithCount(hitLines.join(","), 160)} · context ${window.start + 1}-${window.end + 1}\n${excerpt}\nref=${reference}`;
-        if (count >= limit || (count > 0 && length + line.length > max)) {
-          next = this.store.cursor({ sig: signature, offset: ordinal - 1 });
-          break;
+        if (o.branches !== "all" && indexed && !indexed.active) continue;
+        if (o.role && m.role !== o.role) continue;
+        if (
+          not.some((term) => m.text.toLowerCase().includes(term.toLowerCase()))
+        )
+          continue;
+        const lines = m.text.split("\n");
+        const offsets: number[] = [];
+        let offset = 0;
+        for (const line of lines) {
+          offsets.push(offset);
+          offset += line.length + 1;
         }
-        out.push(line);
-        hits.push({
-          messageNumber: m.seq,
-          role: m.role,
-          part: m.part,
-          line: hitLines[0]!,
-          lines: hitLines,
-          startLine: window.start + 1,
-          endLine: window.end + 1,
-          ref: reference,
-          excerpt,
-          originalChars: contextPreview.originalChars,
-          shownChars: contextPreview.shownChars,
-          omittedChars: contextPreview.omittedChars,
-        });
-        length += line.length;
-        count++;
+        const regexLines = matcher ? await matcher.match(lines) : undefined;
+        for (const window of matchWindows(
+          lines,
+          (i) => (regexLines ? regexLines.has(i) : matches(lines[i]!)),
+          context,
+        )) {
+          if (ordinal++ < page.offset) continue;
+          const contextPreview = shortContext(
+            lines,
+            window,
+            Math.max(0, max - length),
+          );
+          const excerpt = contextPreview.text;
+          const reference = this.store.reference(
+            sid,
+            m.nativeId,
+            Math.min(offsets[window.hits[0]!]!, Math.max(0, m.text.length - 1)),
+            m.part,
+          );
+          const hitLines = window.hits.map((i) => i + 1);
+          const line = `#${m.seq} ${m.role} [${m.part}] hit line${hitLines.length > 1 ? "s" : ""} ${clipWithCount(hitLines.join(","), 160)} · context ${window.start + 1}-${window.end + 1}\n${excerpt}\nref=${reference}`;
+          if (count >= limit || (count > 0 && length + line.length > max)) {
+            next = this.store.cursor({ sig: signature, offset: ordinal - 1 });
+            break;
+          }
+          out.push(line);
+          hits.push({
+            messageNumber: m.seq,
+            role: m.role,
+            part: m.part,
+            line: hitLines[0]!,
+            lines: hitLines,
+            startLine: window.start + 1,
+            endLine: window.end + 1,
+            ref: reference,
+            excerpt,
+            originalChars: contextPreview.originalChars,
+            shownChars: contextPreview.shownChars,
+            omittedChars: contextPreview.omittedChars,
+          });
+          length += line.length;
+          count++;
+        }
+        if (next) break;
       }
-      if (next) break;
+    } finally {
+      await matcher?.close();
     }
     if (!out.length) out.push("No matches.");
     return {
@@ -1767,38 +1798,6 @@ function shortContext(
   if (omittedChars)
     text += `\n[Context clipped; omitted ${omittedChars} chars; shown ${shownChars}/${originalChars} chars; read ref for original]`;
   return { text, originalChars, shownChars, omittedChars };
-}
-
-import { Worker } from "node:worker_threads";
-async function regexMatchLines(
-  lines: string[],
-  pattern: string,
-  ignoreCase: boolean,
-): Promise<Set<number>> {
-  // User regex runs outside the service event loop with a hard CPU-time boundary.
-  return new Promise((resolve, reject) => {
-    const worker = new Worker(
-      `const {parentPort,workerData}=require('node:worker_threads');try{const r=new RegExp(workerData.p,workerData.i?'i':'');parentPort.postMessage({hits:workerData.l.flatMap((l,i)=>r.test(l)?[i]:[])});}catch(e){parentPort.postMessage({error:e.message});}`,
-      { eval: true, workerData: { l: lines, p: pattern, i: ignoreCase } },
-    );
-    const timer = setTimeout(() => {
-      void worker.terminate();
-      reject(
-        new Error(
-          "Regex exceeded 2 seconds; narrow the pattern or use literal matching",
-        ),
-      );
-    }, 2000);
-    worker.once("message", (m) => {
-      clearTimeout(timer);
-      void worker.terminate();
-      m.error ? reject(new Error(m.error)) : resolve(new Set(m.hits));
-    });
-    worker.once("error", (e) => {
-      clearTimeout(timer);
-      reject(e);
-    });
-  });
 }
 
 function validateRole(role?: string): void {

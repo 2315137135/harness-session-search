@@ -84,6 +84,10 @@ export interface DiscoverOptions {
 export interface Adapter {
   source: Source;
   discover(options?: DiscoverOptions): AsyncIterable<SessionInfo>;
+  /** Exact native ID lookup without loading unrelated transcripts. */
+  lookup?(nativeId: string, root?: string): Promise<SessionInfo | undefined>;
+  /** Metadata-only change check; must not read the full transcript. */
+  inspect?(info: SessionInfo): Promise<SessionInfo>;
   load(info: SessionInfo): Promise<Transcript>;
   raw(info: SessionInfo, parts: Part[]): AsyncIterable<RawMessage>;
   close(): Promise<void>;
