@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -392,7 +392,8 @@ test("Claude raw references uniquely identify each block within each part", asyn
 });
 
 test("Claude official SDK exposes the fixture's saved tool blocks without modifying history", async () => {
-  const temp = await mkdtemp(join(tmpdir(), "sess-claude-sdk-"));
+  // The SDK names project storage using the canonical path (/private/var on macOS).
+  const temp = await realpath(await mkdtemp(join(tmpdir(), "sess-claude-sdk-")));
   try {
     const project = join(temp, "project");
     const configDir = join(temp, "config");
