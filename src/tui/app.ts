@@ -1,7 +1,6 @@
 import { appendFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import {
-  TuiAltScreen,
   ProcessTerminal,
   Input,
   ScrollView,
@@ -18,6 +17,7 @@ import type { Config } from "../config.js";
 import type { Source } from "../types.js";
 import type { SessionMetadata } from "../service.js";
 import { TuiClient } from "./client.js";
+import { SessionTui } from "./screen.js";
 import { FilterBar } from "./filters.js";
 import type { Query, SessionRow } from "./protocol.js";
 import { copyCommand, resumeEnvironment } from "./platform.js";
@@ -73,7 +73,7 @@ export async function openTui(
       "sess TUI 需要交互终端；脚本中请使用 sess search 或 sess --help",
     );
   const terminal = new ProcessTerminal();
-  const tui = new TuiAltScreen(terminal, true, undefined, {
+  const tui = new SessionTui(terminal, true, undefined, {
     mouse: true,
     copyOnSelect: false,
   });

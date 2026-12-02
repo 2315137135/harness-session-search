@@ -4,7 +4,6 @@ import {
   CURSOR_MARKER,
   Input,
   ProcessTerminal,
-  TuiAltScreen,
   matchesKey,
   visibleWidth,
   type Component,
@@ -17,6 +16,7 @@ import {
   validateEmbedding,
 } from "../embedding-config.js";
 import { fit, ink, oneLine, paneEdge, shortcut } from "./view.js";
+import { SessionTui } from "./screen.js";
 
 const fields = [
   ["enabled", "语义搜索"],
@@ -349,7 +349,7 @@ export async function openConfigTui(
       "sess config 需要交互终端；脚本中使用 sess config embedding --help 或 --status",
     );
   const term = terminal ?? new ProcessTerminal();
-  const tui = new TuiAltScreen(term, true, undefined, {
+  const tui = new SessionTui(term, true, undefined, {
     mouse: true,
     copyOnSelect: false,
   });

@@ -24,7 +24,7 @@ npm pack --pack-destination .release
 ```sh
 gh auth status
 git add .
-git commit -m "Release harness-session-search 0.1.0"
+git commit -m "Release harness-session-search 0.1.1"
 git branch -M main
 gh repo create OWNER/REPOSITORY --public --source=. --remote=origin --push
 ```
@@ -36,7 +36,7 @@ gh repo create OWNER/REPOSITORY --public --source=. --remote=origin --push
 ```sh
 npm login
 npm whoami
-npm publish .release/harness-session-search-0.1.0.tgz --access public
+npm publish .release/harness-session-search-0.1.1.tgz --access public
 ```
 
 账号启用双因素认证时按 npm 提示完成验证。后续版本先修改 `package.json` 和 lockfile 中的版本，再重新检查、打包；CLI 的版本号从包元数据读取。
