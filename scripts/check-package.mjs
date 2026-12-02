@@ -17,11 +17,27 @@ const execute = promisify(execFile);
 const root = fileURLToPath(new URL("../", import.meta.url));
 const npm = process.env.npm_execpath;
 if (!npm) throw new Error("Run this check using npm run check:package");
-const temporary = await mkdtemp(join(tmpdir(), "sess-package-"));
-const env = { ...process.env, NODE_OPTIONS: "", SESS_EMBED_API_KEY: "" };
-const run = async (file, args, cwd = temporary) =>
-  execute(file, args, { cwd, env, maxBuffer: 8 * 1024 * 1024 });
-try {
+const temporary =
+  process.argv[2] ?? (await mkdtemp(join(tmpdir(), "sess-package-")));
+if (!process.argv[2]) {
+  try {
+    // Windows keeps loaded native modules locked until the checking process exits.
+    const result = await execute(
+      process.execPath,
+      [fileURLToPath(import.meta.url), temporary],
+      {
+        maxBuffer: 8 * 1024 * 1024,
+      },
+    );
+    process.stdout.write(result.stdout);
+    process.stderr.write(result.stderr);
+  } finally {
+    await rm(temporary, { recursive: true, force: true });
+  }
+} else {
+  const env = { ...process.env, NODE_OPTIONS: "", SESS_EMBED_API_KEY: "" };
+  const run = async (file, args, cwd = temporary) =>
+    execute(file, args, { cwd, env, maxBuffer: 8 * 1024 * 1024 });
   const output = await run(
     process.execPath,
     [npm, "pack", "--json", "--pack-destination", temporary],
@@ -252,6 +268,4 @@ try {
   console.log(
     "Installed package passed: CLI link, version/help, skill show/install, Pi import, search/read, settings, worker and dependency audit.",
   );
-} finally {
-  await rm(temporary, { recursive: true, force: true });
 }
