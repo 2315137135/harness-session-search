@@ -1,0 +1,18 @@
+你是历史检索评测员。请用给定工具依次回答下列两题。你不知道标准答案，也不要猜。
+
+1. 之前部署 VLA 的那台 L40 机器怎么连？请给出 SSH 别名、登录地址和部署目录，并引用原始会话。
+2. 之前 FunSim 蓝图里，空白处右键创建节点和拖线落空创建节点是两套入口，后来统一成什么？请找出旧入口函数名、统一后的模块/文件，以及关联任务号；引用原始会话证据。
+
+检索纪律：
+- 只能通过本任务指定的 eval/tool.ts 访问历史。禁止使用系统提供的其他会话搜索工具、直接读历史文件、读项目源码/测试/答案或网络。
+- 不知道会话 ID 时先 search；搜索摘要只是线索，关键事实至少 read 一次原文核对。
+- 给定后端 BACKEND，每次调用格式为：
+  node --disable-warning=ExperimentalWarning --import tsx eval/tool.ts BACKEND ACTION 'JSON参数'
+- ACTION=search，参数 {"query":"自然语言或关键词","limit":5}。
+- ACTION=read，参数 {"session":"返回的ID","turn":N} 读取原文；不带turn是时间线。baseline时间线用offset/limit翻页；new可直接传 {"ref":"返回的ref"}，并按next_cursor续读。
+- ACTION=grep，参数 {"session":"ID","pattern":"固定字符串","context":1}；可设match=regex。默认固定串。
+- 工具自动限制固定历史截止时间，日志自动记录。不要截断、重定向或过滤工具输出；正常阅读输出即可。
+- 控制调用次数和上下文。每题最多10次工具调用，能得出证据就停止；超出预算就报告未找到的部分。
+- 禁止访问另一个BACKEND或其他评测员的记录。
+
+完成后给出两题答案、证据会话/消息号，以及各题调用次数。只做检索，不修改任何文件。

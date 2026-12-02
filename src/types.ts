@@ -1,0 +1,113 @@
+export type Source = "pi" | "codex" | "claude";
+export type Role = "user" | "assistant" | "tool";
+export type Part = "dialogue" | "tool_calls" | "tool_results";
+
+export interface SessionInfo {
+  source: Source;
+  nativeId: string;
+  title: string;
+  cwd: string;
+  createdAt: number;
+  updatedAt: number;
+  locator: string;
+  parentSessionId?: string;
+  /** Source-reported session state; message.active describes a different, intra-session branch. */
+  activity?: "active" | "idle" | "archived";
+  /** Opaque adapter change token; equal tokens permit skipping an import. */
+  stamp: string;
+  /** Source metadata only; conversation payloads stay in messages. */
+  native?: Record<string, unknown>;
+}
+
+export interface Message {
+  nativeId: string;
+  /** 1-based dialogue position; tool results may share the preceding position. */
+  seq: number;
+  role: Role;
+  text: string;
+  ts: number;
+  final: boolean;
+  injected: boolean;
+  active: boolean;
+  /** Changes when the file-order stream jumps between branches. */
+  branch: string;
+  tools: string[];
+  locator: string;
+}
+
+export interface Transcript {
+  info: SessionInfo;
+  messages: Message[];
+  calls?: ToolCall[];
+  capabilities: { toolCalls: boolean; toolResults: boolean; branches: boolean };
+}
+
+/** Transient call parameters; tool results are never needed for operation indexing. */
+export interface ToolCall {
+  name: string;
+  arguments: unknown;
+  nativeId: string;
+  seq: number;
+  ts: number;
+  active: boolean;
+  branch: string;
+  injected: boolean;
+}
+
+export interface OperationEvidence {
+  kind: "skill" | "command" | "directory" | "tool";
+  name: string;
+  count: number;
+  description?: string;
+  external?: boolean;
+  seq: number;
+  ref: string;
+}
+
+export interface RawMessage {
+  nativeId: string;
+  seq: number;
+  role: Role;
+  text: string;
+  part: Part;
+  ts: number;
+}
+
+export interface DiscoverOptions {
+  root?: string;
+  /** Previously indexed file metadata, keyed by absolute locator. */
+  cached?: ReadonlyMap<string, SessionInfo>;
+  /** A read-only list restricted to these native IDs, when supported. */
+  ids?: string[];
+}
+
+export interface Adapter {
+  source: Source;
+  discover(options?: DiscoverOptions): AsyncIterable<SessionInfo>;
+  load(info: SessionInfo): Promise<Transcript>;
+  raw(info: SessionInfo, parts: Part[]): AsyncIterable<RawMessage>;
+  close(): Promise<void>;
+}
+
+export interface Segment {
+  id: string;
+  sessionId: string;
+  ordinal: number;
+  text: string;
+  hash: string;
+  firstSeq: number;
+  lastSeq: number;
+  startAt: number;
+  endAt: number;
+  active: boolean;
+  branch: string;
+  refs: string[];
+  kind?: "dialogue" | "operations";
+  evidence?: OperationEvidence[];
+}
+
+export function sessionId(
+  info: Pick<SessionInfo, "source" | "nativeId">,
+): string {
+  return `${info.source}:${info.nativeId}`;
+}

@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.data/
+eval/results/
+*.log
+
+# Local evaluation labels reference private session history.
+eval/*.tasks.json
+*.tgz
+.env
+.env.*
+.release/
