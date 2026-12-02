@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { CodexAdapter, type CodexRpc } from "../src/adapters/codex.js";
 import type { SessionInfo } from "../src/types.js";
 import { SessionService } from "../src/service.js";
@@ -397,7 +397,7 @@ test("Codex discovery filters root/IDs, visits archived pages, and uses updatedA
     assert.ok(
       rpc.calls
         .filter((c) => c.method === "thread/list")
-        .every((c) => c.params.cwd === "/project"),
+        .every((c) => c.params.cwd === resolve("/project")),
     );
     assert.equal(
       (await collect(adapter.discover({ ids: ["read-"] }))).length,

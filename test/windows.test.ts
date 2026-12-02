@@ -63,7 +63,9 @@ test(
 
     // Node's native spawn cannot execute npm .cmd entry points without a shell.
     await assert.rejects(
-      promisify(execFile)(join(bin, "codex.cmd"), ["app-server"], { env }),
+      async () =>
+        promisify(execFile)(join(bin, "codex.cmd"), ["app-server"], { env }),
+      { code: "EINVAL" },
     );
     const execute = promisify(execFile);
     const cli = async (...args: string[]) =>

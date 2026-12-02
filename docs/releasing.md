@@ -19,7 +19,7 @@ npm pack --pack-destination .release
 
 ## GitHub
 
-先确定仓库名与可见性，并在 `package.json` 中设置对应的 `repository`、`homepage`、`bugs`。初次提交前检查 `git status --short` 和待提交文件；仓库中的 CI 在 Linux 和 macOS 上执行类型检查、测试及安装包检查。
+先确定仓库名与可见性，并在 `package.json` 中设置对应的 `repository`、`homepage`、`bugs`。初次提交前检查 `git status --short` 和待提交文件；CI 在 Linux 和 macOS 上运行完整检查，在 Windows 上验证 Codex 导入、搜索、命令启动和安装包。
 
 ```sh
 gh auth status
