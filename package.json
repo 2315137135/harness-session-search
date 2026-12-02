@@ -1,6 +1,6 @@
 {
   "name": "harness-session-search",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -23,15 +23,17 @@
     "@lancedb/lancedb": "0.42.1",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "commander": "^14.0.0",
+    "cross-spawn": "7.1.0",
     "typescript": "^5.9.3",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/node": "^24.0.0",
-    "prettier": "3.6.2",
-    "tsx": "^4.20.0",
     "@earendil-works/pi-coding-agent": "1.6.1",
-    "esbuild": "0.28.2"
+    "@types/cross-spawn": "^6.0.6",
+    "@types/node": "^24.0.0",
+    "esbuild": "0.28.2",
+    "prettier": "3.6.2",
+    "tsx": "^4.20.0"
   },
   "description": "Search, browse and resume local Pi, Codex and Claude Code sessions",
   "files": [

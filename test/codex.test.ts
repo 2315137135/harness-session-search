@@ -780,7 +780,10 @@ test("Codex transport reports process failures, malformed JSON and timeouts", as
     timeoutMs: 200,
   });
   try {
-    await assert.rejects(missing.load(info), /ENOENT/);
+    await assert.rejects(
+      missing.load(info),
+      /ENOENT.*codex --version works in the same terminal/,
+    );
   } finally {
     await missing.close();
   }

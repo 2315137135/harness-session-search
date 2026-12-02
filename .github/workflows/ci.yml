@@ -21,3 +21,16 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run check:package
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npx tsx --test test/codex.test.ts test/windows.test.ts
+      - run: npm run check:package

@@ -1,4 +1,5 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import spawn from "cross-spawn";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { operationArguments } from "../operations.js";
@@ -99,18 +100,26 @@ class AppServer implements CodexRpc {
     if (this.closed)
       return Promise.reject(new Error("Codex adapter is closed"));
     return (this.ready ??= (async () => {
+      const command = this.options.command ?? "codex";
       const child = (this.child = spawn(
-        this.options.command ?? "codex",
+        command,
         this.options.args ?? ["app-server"],
         {
           env: this.options.env ?? process.env,
           stdio: ["pipe", "pipe", "pipe"],
         },
-      ));
+      ) as ChildProcessWithoutNullStreams);
       child.stderr.on("data", (chunk: Buffer) => {
         this.stderr = (this.stderr + chunk.toString()).slice(-4096);
       });
-      child.on("error", (error) => this.fail(error));
+      child.on("error", (error: NodeJS.ErrnoException) =>
+        this.fail(
+          new Error(
+            `Cannot start Codex (${command}): ${error.message}. Check that codex --version works in the same terminal as sess.`,
+            { cause: error },
+          ),
+        ),
+      );
       child.stdin.on("error", (error) => this.fail(error));
       child.on("exit", (code, signal) =>
         this.fail(

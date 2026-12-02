@@ -14,6 +14,8 @@ sess
 
 `sess index` 增量导入历史；有新记录时重新运行。也可从 [GitHub Release](https://github.com/2315137135/harness-session-search/releases/latest) 下载 `.tgz`，执行 `npm install -g ./下载的文件.tgz`。
 
+Windows 下请在运行 sess 的同一终端确认 `codex --version` 可用。Windows 与 WSL 的历史目录通常各自独立；搜索无结果时，先运行 `sess index --source codex --no-embed` 检查导入错误，再用 `sess search '关键词' --all` 排除当前目录筛选的影响。
+
 ## 终端界面
 
 直接运行 `sess` 浏览全部目录的会话，通过目录和来源筛选缩小范围。

@@ -1,5 +1,5 @@
 import { appendFileSync } from "node:fs";
-import { spawn } from "node:child_process";
+import spawn from "cross-spawn";
 import {
   ProcessTerminal,
   Input,
