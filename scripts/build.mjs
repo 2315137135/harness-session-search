@@ -2,7 +2,7 @@ import { rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createRequire, isBuiltin } from "node:module";
 import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { build } from "esbuild";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const require = createRequire(import.meta.url);
@@ -36,11 +36,14 @@ const bundled = await build({
       name: "session-helpers-only",
       setup(builder) {
         // The selected helpers need no third-party runtime imports. Keep unused SDK imports out.
-        builder.onResolve({ filter: /^[^./]/ }, ({ path }) => ({
-          path,
-          external: true,
-          ...(!isBuiltin(path) ? { sideEffects: false } : {}),
-        }));
+        builder.onResolve({ filter: /^[^./]/ }, ({ path }) => {
+          if (isAbsolute(path)) return;
+          return {
+            path,
+            external: true,
+            ...(!isBuiltin(path) ? { sideEffects: false } : {}),
+          };
+        });
       },
     },
   ],
