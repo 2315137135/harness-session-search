@@ -15,16 +15,18 @@ test(
     timeout: 30_000,
   },
   async (t) => {
-    const temp = await mkdtemp(join(tmpdir(), "sess windows 中文 & "));
+    const temp = await mkdtemp(join(tmpdir(), "sess windows 中文 "));
     t.after(() => rm(temp, { recursive: true, force: true }));
     const bin = join(temp, "npm bin");
     const fixture = join(temp, "codex fixture");
     await mkdir(fixture);
+    const project = join(temp, "project & 中文");
+    await mkdir(project);
     const script = join(fixture, "codex.mjs");
     const thread = {
       id: "windows-codex-fixture",
       preview: "Windows history",
-      cwd: temp,
+      cwd: project,
       createdAt: 1,
       updatedAt: 2,
     };
@@ -102,7 +104,7 @@ test(
               "tsx",
               fileURLToPath(new URL("../src/cli.ts", import.meta.url)),
               "--data-dir",
-              join(temp, "data"),
+              join(project, "data"),
               "--json",
               ...args,
             ],
@@ -120,6 +122,7 @@ test(
     const output = await new Promise<string>((resolve, reject) => {
       const child = spawn("codex", ["resume", argument], {
         env,
+        cwd: project,
         stdio: ["ignore", "pipe", "pipe"],
         shell: false,
       });
