@@ -59,4 +59,4 @@ sess --json read current --tail 8
 
 `info` 支持完整会话 ID、唯一片段、ref、Pi JSONL 路径和 `current`。恢复命令含工作目录及参数，只供用户复制执行；来源不可用时返回缓存元信息和警告。`native` 保留来源暴露的元数据，文件路径不由目录规则猜测。旧索引的元数据在单会话刷新或导入时补齐。
 
-程序缺失时先确认 `command -v sess`；可通过 `npm install -g harness-session-search` 安装。参数细节用 `sess <command> --help`。
+程序缺失时先确认 `command -v sess`；可通过 `npm install -g https://github.com/2315137135/harness-session-search/releases/download/v0.1.0/harness-session-search-0.1.0.tgz` 安装。参数细节用 `sess <command> --help`。
