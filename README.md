@@ -7,7 +7,8 @@
 需要 Node.js 24+；读取 Codex 历史时需要本机 `codex` CLI。默认使用关键词搜索，语义搜索通过 `sess config` 可选配置，不需要随 sess 安装模型或推理服务。Claude 历史通过官方 Agent SDK 读取，不要求 Claude CLI 已登录或正在运行。
 
 ```sh
-npm install -g https://github.com/2315137135/harness-session-search/releases/download/v0.1.0/harness-session-search-0.1.0.tgz
+curl -fL https://github.com/2315137135/harness-session-search/releases/download/v0.1.0/harness-session-search-0.1.0.tgz -o harness-session-search-0.1.0.tgz
+npm install -g ./harness-session-search-0.1.0.tgz
 sess index --source pi,codex,claude
 
 sess
