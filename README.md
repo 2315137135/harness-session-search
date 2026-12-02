@@ -7,8 +7,8 @@
 需要 Node.js 24+；读取 Codex 历史时需要本机 `codex` CLI。默认使用关键词搜索，语义搜索通过 `sess config` 可选配置，不需要随 sess 安装模型或推理服务。Claude 历史通过官方 Agent SDK 读取，不要求 Claude CLI 已登录或正在运行。
 
 ```sh
-curl -fL https://github.com/2315137135/harness-session-search/releases/download/v0.1.0/harness-session-search-0.1.0.tgz -o harness-session-search-0.1.0.tgz
-npm install -g ./harness-session-search-0.1.0.tgz
+npm install -g harness-session-search
+sess skill install
 sess index --source pi,codex,claude
 
 sess
@@ -29,6 +29,8 @@ sess grep pi:<session-id> '做一版' --role user --not '引用'
 sess grep codex:<session-id> 'Connection refused' --in tool_results
 sess stat
 ```
+
+也可从 [GitHub Release](https://github.com/2315137135/harness-session-search/releases/latest) 下载 `.tgz`，然后执行 `npm install -g ./harness-session-search-0.1.0.tgz`。
 
 从源码运行：在仓库目录执行 `npm ci && npm run build`，然后使用 `./bin/sess`。发布包只包含 Pi SDK 中读取历史需要的解析函数，不需要安装完整 Pi 运行时；第三方许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。恢复 Pi 会话仍需要单独安装 Pi CLI。
 
