@@ -44,7 +44,7 @@ export type Request =
       type: "message";
       id: number;
       session: string;
-      turn: number;
+      message: number;
       cursor?: string;
     }
   | { type: "close" };
@@ -68,5 +68,10 @@ export type Response =
   | { type: "error"; id: number; error: string };
 export type WorkerConfig = Config;
 export function searchOptions(q: Query, signal: AbortSignal): SearchOptions {
-  return { ...q, limit: 20, signal };
+  return {
+    ...q,
+    cwd: q.scope === "all" ? undefined : q.cwd,
+    limit: 20,
+    signal,
+  };
 }

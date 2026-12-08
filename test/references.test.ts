@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "../src/store.js";
-import { cursor, ref } from "../src/util.js";
+import { ref } from "../src/util.js";
 
 function seed(store: Store) {
   store.db
@@ -24,7 +24,7 @@ function seed(store: Store) {
     );
 }
 
-test("short references are stable, 18 characters, persistent and compatible with long refs", (t) => {
+test("short references are stable, 18 characters and persistent", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "short-ref-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   let store = new Store(dir);
@@ -51,10 +51,6 @@ test("short references are stable, 18 characters, persistent and compatible with
     part: "tool_results",
   };
   assert.deepEqual(store.parseReference(a), expected);
-  assert.deepEqual(
-    store.parseReference(ref("pi:session", "message", 123, "tool_results")),
-    expected,
-  );
   store.close();
   store = new Store(dir);
   try {
@@ -97,7 +93,7 @@ test("short refs report a missing local mapping and reject collisions rather tha
   );
 });
 
-test("short cursors persist across processes, preserve full state and accept legacy cursors", (t) => {
+test("short cursors persist across processes and preserve full state", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "short-cursor-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   let store = new Store(dir);
@@ -114,7 +110,6 @@ test("short cursors persist across processes, preserve full state and accept leg
   assert.equal(store.cursor(state), value);
   assert.notEqual(store.cursor({ ...state, offset: 301 }), value);
   assert.deepEqual(store.parseCursor(value), state);
-  assert.deepEqual(store.parseCursor(cursor(state)), state);
   store.close();
   store = new Store(dir);
   try {

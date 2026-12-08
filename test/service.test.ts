@@ -6,7 +6,6 @@ import { join } from "node:path";
 import { config } from "../src/config.js";
 import { SessionService } from "../src/service.js";
 import { segmentTranscript } from "../src/segments.js";
-import { ref } from "../src/util.js";
 import type { Transcript, Message } from "../src/types.js";
 
 function message(
@@ -136,7 +135,7 @@ test("references round-trip full original in pages without silent truncation", a
   const original = "你好\n".repeat(4000);
   put(s, transcript("large", [message(1, original)]));
   const first = await s.read({
-    ref: ref("pi:large", "m1"),
+    ref: s.store.reference("pi:large", "m1"),
     view: "raw",
     maxChars: 3000,
     refresh: false,
@@ -147,7 +146,7 @@ test("references round-trip full original in pages without silent truncation", a
     total = 3000;
   while (c) {
     const r = await s.read({
-      ref: ref("pi:large", "m1"),
+      ref: s.store.reference("pi:large", "m1"),
       view: "raw",
       cursor: c,
       maxChars: 3000,
@@ -167,12 +166,12 @@ test("timeline and exact search pagination do not skip matches", async (t) => {
       Array.from({ length: 8 }, (_, i) => message(i + 1, `needle ${i}\nmore`)),
     ),
   );
-  const a = await s.read({ session: "pi:pages", count: 3, refresh: false });
+  const a = await s.read({ session: "pi:pages", limit: 3, refresh: false });
   assert.match(a.text, /#3 /);
   assert.ok(a.nextCursor);
   const b = await s.read({
     session: "pi:pages",
-    count: 3,
+    limit: 3,
     cursor: a.nextCursor,
     refresh: false,
   });
@@ -221,7 +220,7 @@ test("raw timelines return full messages and continue within messages without ga
   const whole = await s.read({
     session: "pi:raw-timeline",
     from: 1,
-    count: 1,
+    limit: 1,
     view: "raw",
     maxChars: 1800,
     refresh: false,
@@ -230,7 +229,7 @@ test("raw timelines return full messages and continue within messages without ga
   assert.equal(whole.messages![0]!.preview, undefined);
   assert.doesNotMatch(whole.text, /preview|omitted/);
 
-  for (const count of [1, 3]) {
+  for (const limit of [1, 3]) {
     let cursor: string | undefined;
     const recovered = new Map<number, string>();
     let pages = 0;
@@ -238,7 +237,7 @@ test("raw timelines return full messages and continue within messages without ga
       const result = await s.read({
         session: "pi:raw-timeline",
         from: 1,
-        count,
+        limit,
         view: "raw",
         maxChars: 97,
         cursor,
@@ -292,12 +291,8 @@ test("raw timelines return full messages and continue within messages without ga
     /Cursor/,
   );
   await assert.rejects(
-    s.read({
-      session: "pi:raw-timeline",
-      include: ["tool_results"],
-      refresh: false,
-    }),
-    /--turn N/,
+    s.read({ session: "pi:raw-timeline", from: 3, to: 2, refresh: false }),
+    /to must/,
   );
 });
 
@@ -380,7 +375,12 @@ test("historical branches are explicit and direct references remain readable", a
     /branch="historical"/,
   );
   assert.match(
-    (await s.read({ ref: ref("pi:branches", "m1"), refresh: false })).text,
+    (
+      await s.read({
+        ref: s.store.reference("pi:branches", "m1"),
+        refresh: false,
+      })
+    ).text,
     /abandoned_unique_791/,
   );
 });
@@ -498,7 +498,7 @@ test("long message previews expose section refs while raw reading stays exact", 
   put(s, transcript("outline", [message(1, original)]));
   const preview = await s.read({
     session: "pi:outline",
-    turn: 1,
+    message: 1,
     maxChars: 650,
     refresh: false,
   });
@@ -520,7 +520,7 @@ test("long message previews expose section refs while raw reading stays exact", 
   assert.match(originalPage.text, /original chars/);
   const first = await s.read({
     session: "pi:outline",
-    turn: 1,
+    message: 1,
     view: "raw",
     maxChars: 100,
     refresh: false,
@@ -580,7 +580,7 @@ test("tool blocks count real calls and page by display items without dropping di
   );
   const first = await s.read({
     session: "pi:blocks",
-    count: 2,
+    limit: 2,
     maxChars: 4000,
     refresh: false,
   });
@@ -595,7 +595,7 @@ test("tool blocks count real calls and page by display items without dropping di
   assert.equal(first.messages![1]!.toolCount, 3);
   const next = await s.read({
     session: "pi:blocks",
-    count: 2,
+    limit: 2,
     maxChars: 4000,
     cursor: first.nextCursor,
     refresh: false,
@@ -606,7 +606,7 @@ test("tool blocks count real calls and page by display items without dropping di
   );
   const last = await s.read({
     session: "pi:blocks",
-    count: 2,
+    limit: 2,
     cursor: next.nextCursor,
     refresh: false,
   });
@@ -618,7 +618,7 @@ test("tool blocks count real calls and page by display items without dropping di
   const expanded = await s.read({
     session: "pi:blocks",
     from: 2,
-    count: 2,
+    limit: 2,
     mergeTools: false,
     maxChars: 4000,
     refresh: false,
@@ -633,7 +633,7 @@ test("tool blocks count real calls and page by display items without dropping di
   );
   const exact = await s.read({
     ref: first.messages![1]!.endRef,
-    include: ["dialogue"],
+    in: ["dialogue"],
     view: "raw",
     refresh: false,
   });
@@ -641,17 +641,17 @@ test("tool blocks count real calls and page by display items without dropping di
   assert.match(exact.text, /no dialogue text; tool data not included/);
   assert.equal(
     exact.messages![0]!.toolRead!.command,
-    "sess read pi:blocks --turn 3 --include tool_calls,tool_results",
+    "sess read pi:blocks --from 3 --to 3 --view tools --in tool_calls,tool_results",
   );
   assert.match(
     first.text,
-    /sess read pi:blocks --turn 2 --include tool_calls,tool_results/,
+    /sess read pi:blocks --from 2 --to 3 --view tools --in tool_calls,tool_results/,
   );
   assert.equal(first.messages![1]!.toolRead!.through, 3);
   const rawTimeline = await s.read({
     session: "pi:blocks",
     from: 2,
-    count: 2,
+    limit: 2,
     view: "raw",
     maxChars: 4,
     refresh: false,
@@ -666,7 +666,7 @@ test("tool blocks count real calls and page by display items without dropping di
   const rawContinuation = await s.read({
     session: "pi:blocks",
     from: 2,
-    count: 2,
+    limit: 2,
     view: "raw",
     maxChars: 4,
     cursor: rawTimeline.nextCursor,
@@ -694,7 +694,7 @@ test("large consecutive tool runs merge across storage batches and stop at branc
   put(s, transcript("many-tools", [...tools, message(451, "answer")]));
   const r = await s.read({
     session: "pi:many-tools",
-    count: 4,
+    limit: 4,
     maxChars: 4000,
     refresh: false,
   });

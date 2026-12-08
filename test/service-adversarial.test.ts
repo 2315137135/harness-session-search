@@ -330,7 +330,7 @@ test("timeline tail/from preserve chronological message IDs across active branch
   const from = await service.read({
     session: "pi:ranges",
     from: 10,
-    count: 1,
+    limit: 1,
     refresh: false,
   });
   assert.match(from.text, /#10 assistant/);
@@ -338,7 +338,7 @@ test("timeline tail/from preserve chronological message IDs across active branch
   const next = await service.read({
     session: "pi:ranges",
     from: 10,
-    count: 1,
+    limit: 1,
     cursor: from.nextCursor,
     refresh: false,
   });
@@ -348,7 +348,7 @@ test("timeline tail/from preserve chronological message IDs across active branch
     /tail or from/,
   );
   await assert.rejects(
-    service.read({ session: "pi:ranges", turn: 2, tail: 2, refresh: false }),
+    service.read({ session: "pi:ranges", message: 2, tail: 2, refresh: false }),
     /timelines/,
   );
 });
@@ -410,7 +410,7 @@ test("raw second-call and tool-result hit refs round-trip original text and cont
   const timeline = await service.read({
     session: "pi:review",
     from: 2,
-    count: 1,
+    limit: 1,
     refresh: false,
   });
   const empty = await service.read({
@@ -420,15 +420,25 @@ test("raw second-call and tool-result hit refs round-trip original text and cont
   });
   assert.equal(empty.raw!.text, "");
   assert.match(empty.text, /no dialogue text; tool data not included/);
-  assert.match(empty.text, /--turn 2 --include tool_calls,tool_results/);
+  assert.match(
+    empty.text,
+    /--from 2 --to 2 --view tools --in tool_calls,tool_results/,
+  );
   const tools = await service.read({
     session: "pi:review",
-    turn: 2,
-    include: ["tool_calls", "tool_results"],
+    message: 2,
+    in: ["tool_calls", "tool_results"],
+    view: "raw",
     refresh: false,
   });
-  assert.match(tools.raw!.text, /second_call_marker_743/);
-  assert.match(tools.raw!.text, /result_marker_744/);
+  assert.match(
+    tools.toolEntries!.map((entry) => entry.text).join("\n"),
+    /second_call_marker_743/,
+  );
+  assert.match(
+    tools.toolEntries!.map((entry) => entry.text).join("\n"),
+    /result_marker_744/,
+  );
   const merged = await service.grep({
     session: "pi:review",
     pattern: "line|result_marker_744",
@@ -444,7 +454,7 @@ test("raw second-call and tool-result hit refs round-trip original text and cont
     refresh: false,
   });
   assert.equal(
-    mergedRaw.raw!.text,
+    mergedRaw.toolEntries![0]!.text,
     "unrelated first line\nresult_marker_744\nlast line",
   );
   for (const [part, pattern, expected] of [
@@ -472,7 +482,7 @@ test("raw second-call and tool-result hit refs round-trip original text and cont
         cursor,
         refresh: false,
       });
-      original += page.raw!.text;
+      original += page.toolEntries![0]!.text;
       cursor = page.nextCursor;
     } while (cursor);
     assert.equal(original, expected);

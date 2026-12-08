@@ -241,8 +241,8 @@ test("Pi indexes operation-only clues automatically and their search refs read t
     hit.operations!.some((e) => e.kind === "command" && e.name === "xmind"),
   );
   const raw = await service.read({ ref: hit.ref, refresh: false });
-  assert.equal(raw.raw!.part, "tool_calls");
-  assert.match(raw.raw!.text, /xmind inspect map.xmind/);
+  assert.equal(raw.toolEntries![0]!.part, "tool_calls");
+  assert.match(raw.toolEntries![0]!.text, /xmind inspect map.xmind/);
   assert.equal(
     (
       await service.search({
@@ -335,6 +335,7 @@ test("operation search keeps identical tool distributions separate, merges each 
     ...opts,
     query: "整理 xmind",
     scope: "all",
+    cwd: undefined,
     limit: 20,
   });
   assert.equal(

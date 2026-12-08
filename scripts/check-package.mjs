@@ -54,6 +54,7 @@ if (!process.argv[2]) {
     "dist/src/tui/config.js",
     "dist/package.json",
     "skills/sess/SKILL.md",
+    "skills/sess-dict/SKILL.md",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
   ])
@@ -61,7 +62,7 @@ if (!process.argv[2]) {
   for (const path of paths)
     assert.match(
       path,
-      /^(?:bin\/sess|dist\/(?:src\/.*\.js|package\.json)|skills\/sess\/.*\.md|docs\/(?:tui-design|releasing)\.md|(?:README\.md|LICENSE|THIRD_PARTY_NOTICES\.md|package\.json))$/,
+      /^(?:bin\/sess|dist\/(?:src\/.*\.js|package\.json)|skills\/sess(?:-dict)?\/.*\.md|docs\/(?:tui-design|releasing)\.md|(?:README\.md|LICENSE|THIRD_PARTY_NOTICES\.md|package\.json))$/,
       `Unexpected package file: ${path}`,
     );
   console.log(
@@ -161,6 +162,21 @@ if (!process.argv[2]) {
     skill.stdout,
   );
   await access(join(installed.path, "references/operations.md"));
+  const dictSkill = await execute(
+    process.execPath,
+    [executable, "--json", "skill", "install", "sess-dict"],
+    {
+      cwd: temporary,
+      env: { ...env, HOME: home, USERPROFILE: home },
+    },
+  );
+  const installedDict = JSON.parse(dictSkill.stdout);
+  assert.equal(installedDict.path, join(home, ".agents/skills/sess-dict"));
+  assert.equal(
+    await readFile(join(installedDict.path, "SKILL.md"), "utf8"),
+    (await run(process.execPath, [executable, "skill", "show", "sess-dict"]))
+      .stdout,
+  );
   const data = join(temporary, "data"),
     histories = join(temporary, "histories");
   await mkdir(data);
@@ -217,6 +233,20 @@ if (!process.argv[2]) {
         ])
       ).stdout,
     );
+  assert.deepEqual((await cli("dict")).entries, []);
+  const { setDict } = await import(
+    pathToFileURL(join(pkg, "dist/src/dict.js"))
+  );
+  await setDict(data, {
+    name: "package-term",
+    scope: "global",
+    summary: "packaged glossary smoke entry",
+    body: "search via sess search",
+  });
+  assert.equal(
+    (await cli("dict", "get", "package-term")).entry.summary,
+    "packaged glossary smoke entry",
+  );
   assert.equal(
     (await cli("index", "--source", "pi", "--no-embed")).imported,
     1,
@@ -228,7 +258,7 @@ if (!process.argv[2]) {
       await cli(
         "read",
         "pi:package-smoke",
-        "--turn",
+        "--message",
         "1",
         "--view",
         "raw",
@@ -260,6 +290,9 @@ if (!process.argv[2]) {
     ]);
     assert.equal(linked.stdout.trim(), info.version);
   }
+  console.log(
+    "Installed package functional checks passed, including navigation dictionary and both skills; running dependency audit.",
+  );
   await run(
     process.execPath,
     [npm, "audit", "--omit=dev", "--audit-level=low"],

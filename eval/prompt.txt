@@ -9,7 +9,7 @@
 - 给定后端 BACKEND，每次调用格式为：
   node --disable-warning=ExperimentalWarning --import tsx eval/tool.ts BACKEND ACTION 'JSON参数'
 - ACTION=search，参数 {"query":"自然语言或关键词","limit":5}。
-- ACTION=read，参数 {"session":"返回的ID","turn":N} 读取原文；不带turn是时间线。baseline时间线用offset/limit翻页；new可直接传 {"ref":"返回的ref"}，并按next_cursor续读。
+- ACTION=read，参数 {"session":"返回的ID","message":N,"view":"raw"} 读取原文；不带message是时间线。baseline时间线用offset/limit翻页；new可直接传 {"ref":"返回的ref","view":"raw"}，并按nextCursor续读。
 - ACTION=grep，参数 {"session":"ID","pattern":"固定字符串","context":1}；可设match=regex。默认固定串。
 - 工具自动限制固定历史截止时间，日志自动记录。不要截断、重定向或过滤工具输出；正常阅读输出即可。
 - 控制调用次数和上下文。每题最多10次工具调用，能得出证据就停止；超出预算就报告未找到的部分。

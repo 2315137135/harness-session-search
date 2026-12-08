@@ -313,16 +313,21 @@ export function searchResultBlock(
   return `<result ${attrs}>\n${escape(body)}\n</result>`;
 }
 
-export function resultText(result: {
-  text: string;
-  nextCursor?: string;
-  warnings?: string[];
-}): string {
+export function resultText(
+  result: {
+    text: string;
+    nextCursor?: string;
+    warnings?: string[];
+  },
+  format: "cli" | "mcp" = "mcp",
+): string {
   return [
     result.text,
     ...(result.warnings ?? []),
     result.nextCursor
-      ? `Continue with same arguments; cursor=${result.nextCursor}`
+      ? format === "cli"
+        ? `Next page: repeat with the same arguments and --cursor ${result.nextCursor}`
+        : `Continue with same arguments; cursor=${result.nextCursor}`
       : "",
   ]
     .filter(Boolean)

@@ -146,7 +146,11 @@ test("identical inherited hits collapse before limit, select latest rather than 
     const read = await s.read({ ref: value[1], view: "raw", refresh: false });
     assert.match(read.text, /shared_history_marker/);
   }
-  const read = await s.read({ session: "codex:new", turn: 1, refresh: false });
+  const read = await s.read({
+    session: "codex:new",
+    message: 1,
+    refresh: false,
+  });
   assert.match(read.text, /forked-from=codex:middle/);
 });
 

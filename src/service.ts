@@ -1,6 +1,7 @@
 import { constants } from "node:fs";
 import { access } from "node:fs/promises";
-import { resolve, isAbsolute } from "node:path";
+import { isAbsolute } from "node:path";
+import { sessionIdentity, sessionTarget } from "./session-target.js";
 import type { Config } from "./config.js";
 import type {
   Adapter,
@@ -9,7 +10,21 @@ import type {
   Source,
   SessionInfo,
   OperationEvidence,
+  RawMessage,
 } from "./types.js";
+import { toolPreview } from "./tool-preview.js";
+import {
+  parseParameters,
+  readParameters,
+  type SearchOptions,
+  type ReadOptions,
+  type GrepOptions,
+  searchParameters,
+  grepParameters,
+  infoParameters,
+  listParameters,
+  type ListOptions,
+} from "./parameters.js";
 import { sessionId } from "./types.js";
 import {
   Store,
@@ -20,7 +35,7 @@ import {
 import { operationSegments } from "./operations.js";
 import { segmentTranscript } from "./segments.js";
 import { Vectors } from "./vectors.js";
-import { bounded, hash, parseRef, short } from "./util.js";
+import { hash, parseRef, short } from "./util.js";
 import { writerLock } from "./lock.js";
 import { RegexMatcher } from "./regex.js";
 import {
@@ -44,10 +59,24 @@ export interface Result {
   warnings?: string[];
   metrics?: Record<string, number>;
   session?: string;
-  scope?: { mode: "cwd" | "all"; cwd?: string; not: string[] };
+  scope?: {
+    mode: "cwd" | "all";
+    cwd?: string;
+    not?: string[];
+    excluded?: string[];
+  };
+  sessions?: ListedHit[];
+  latestImportAt?: number | null;
   results?: SearchHit[];
   messages?: TimelineItem[];
   matches?: GrepHit[];
+  toolEntries?: ToolEntry[];
+  coverage?: {
+    parts: Part[];
+    indexedSessionsOnly: boolean;
+    scanned: number;
+    unavailable: number;
+  };
   raw?: {
     text: string;
     messageNumber?: number;
@@ -60,6 +89,26 @@ export interface Result {
     ref?: string;
   };
   info?: SessionMetadata;
+}
+export interface ListedHit {
+  sessionId: string;
+  source: Source;
+  title: string;
+  cwd: string;
+  createdAt: number;
+  updatedAt: number;
+  indexedAt: number | null;
+  size: { messages: number; chars: number };
+  activity?: SessionInfo["activity"];
+  parentSessionId?: string;
+}
+export interface ToolEntry {
+  messageNumber: number;
+  part: Part;
+  ref: string;
+  text: string;
+  originalChars: number;
+  raw?: { offset: number; end: number; remainingChars: number };
 }
 export interface SearchHit {
   sessionId: string;
@@ -143,49 +192,12 @@ export interface SessionMetadata {
   resume: { cwd: string; argv: string[]; command: string } | null;
   native: Record<string, unknown>;
 }
-export interface SearchOptions extends Filter {
-  signal?: AbortSignal;
-  ops?: boolean;
-  query: string;
-  scope?: "cwd" | "all";
-  limit?: number;
-  cursor?: string;
-  lexicalOnly?: boolean;
-  exact?: boolean;
-}
-export interface ReadOptions {
-  tail?: number;
-  from?: number;
-  view?: "preview" | "raw";
-  session?: string;
-  ref?: string;
-  turn?: number;
-  count?: number;
-  cursor?: string;
-  maxChars?: number;
-  branches?: "active" | "all";
-  include?: Part[];
-  refresh?: boolean;
-  role?: Message["role"];
-  textOnly?: boolean;
-  mergeTools?: boolean;
-  skipInjected?: boolean;
-}
-export interface GrepOptions {
-  session: string;
-  pattern: string;
-  match?: "literal" | "regex";
-  ignoreCase?: boolean;
-  in?: Part[];
-  context?: number;
-  limit?: number;
-  cursor?: string;
-  branches?: "active" | "all";
-  maxChars?: number;
-  refresh?: boolean;
-  role?: Message["role"];
-  not?: string[];
-}
+export type {
+  SearchOptions,
+  ReadOptions,
+  GrepOptions,
+  ListOptions,
+} from "./parameters.js";
 interface Fused {
   s: SegmentRow;
   score: number;
@@ -358,30 +370,7 @@ export class SessionService {
     value: string,
     snapshot = false,
   ): Promise<{ sid: string; loaded: boolean }> {
-    let target = value;
-    if (target === "current") {
-      const explicit = process.env.SESS_SESSION_ID;
-      if (explicit) {
-        if (!/^(pi|codex|claude):[^\s]+$/.test(explicit))
-          throw new Error("SESS_SESSION_ID must be a full source:session-id");
-        target = explicit;
-      } else if (process.env.CODEX_THREAD_ID) {
-        if (process.env.PI_SESSION_FILE || process.env.PI_SESSION_ID)
-          throw new Error(
-            "Conflicting current session bindings: CODEX_THREAD_ID and PI_SESSION_FILE/PI_SESSION_ID. Set SESS_SESSION_ID=source:session-id explicitly.",
-          );
-        if (!/^[^\s:]+$/.test(process.env.CODEX_THREAD_ID))
-          throw new Error("CODEX_THREAD_ID must be a native thread ID");
-        target = `codex:${process.env.CODEX_THREAD_ID}`;
-      } else if (process.env.PI_SESSION_FILE)
-        target = resolve(process.env.PI_SESSION_FILE);
-      else if (process.env.PI_SESSION_ID)
-        target = `pi:${process.env.PI_SESSION_ID}`;
-      else
-        throw new Error(
-          "Current session is not bound. Set SESS_SESSION_ID=source:session-id, use Codex CODEX_THREAD_ID or Pi PI_SESSION_FILE/PI_SESSION_ID, or pass a full session ID / Pi JSONL path; newest-file guessing is disabled.",
-        );
-    }
+    const target = sessionTarget(value);
     if (isAbsolute(target) && target.endsWith(".jsonl")) {
       const cached = this.store.db
         .prepare("SELECT id FROM sessions WHERE source='pi' AND locator=?")
@@ -468,7 +457,8 @@ export class SessionService {
     return { session: id, cwd: info.cwd, title: info.title, ...counts };
   }
   async info(value = "current", refresh = true): Promise<Result> {
-    const target = /^(r\.|ss1\.)/.test(value)
+    parseParameters(infoParameters, { session: value, refresh });
+    const target = value.startsWith("r.")
       ? this.store.parseReference(value).session
       : value;
     const { sid, loaded } = await this.resolveTarget(target, !refresh);
@@ -571,11 +561,104 @@ export class SessionService {
         );
       });
   }
+  async list(o: ListOptions = {}): Promise<Result> {
+    o = parseParameters(listParameters, o);
+    if (o.scope === "all" && o.cwd !== undefined)
+      throw new Error("Use scope=all or cwd, not both");
+    if (o.before !== undefined && o.after !== undefined && o.after > o.before)
+      throw new Error("after must be at or before before");
+    const started = performance.now();
+    const mode = o.scope ?? "cwd";
+    const cwd = mode === "all" ? undefined : (o.cwd ?? process.cwd());
+    const exclude = [
+      ...new Set(await Promise.all((o.exclude ?? []).map(sessionIdentity))),
+    ].sort();
+    const sources = o.sources ? [...new Set(o.sources)].sort() : undefined;
+    const filter = { cwd, sources, exclude, before: o.before, after: o.after };
+    const limit = o.limit ?? 10;
+    const sig = hash(JSON.stringify({ kind: "list", ...filter, limit }));
+    const position = o.cursor
+      ? this.store.parseCursor<{ sig: string; updatedAt: number; id: string }>(
+          o.cursor,
+        )
+      : undefined;
+    if (
+      position &&
+      (position.sig !== sig ||
+        !Number.isFinite(position.updatedAt) ||
+        typeof position.id !== "string")
+    )
+      throw new Error("Cursor does not match list");
+    const rows = this.store.recent(filter, limit + 1, position);
+    const sessions = rows.slice(0, limit).map(
+      (info): ListedHit => ({
+        sessionId: sessionId(info),
+        source: info.source,
+        title: info.title,
+        cwd: info.cwd,
+        createdAt: info.createdAt,
+        updatedAt: info.updatedAt,
+        indexedAt: info.indexedAt,
+        size: info.size,
+        activity: info.activity,
+        parentSessionId: info.parentSessionId,
+      }),
+    );
+    const latestImportAt = this.store.db
+      .prepare("SELECT max(indexed_at) AS latest FROM session_metadata")
+      .get()!.latest as number | null;
+    const populated = !!this.store.db
+      .prepare("SELECT 1 FROM sessions LIMIT 1")
+      .get();
+    const last = sessions.at(-1);
+    const nextCursor =
+      rows.length > limit && last
+        ? this.store.cursor({
+            sig,
+            updatedAt: last.updatedAt,
+            id: last.sessionId,
+          })
+        : undefined;
+    const time = (value: number) => new Date(value).toISOString();
+    const body = sessions.length
+      ? sessions
+          .map(
+            (s, i) =>
+              `${i + 1}. [${s.sessionId}] ${short(s.title.replace(/\s+/g, " "), 120)}\n   updated ${time(s.updatedAt)} · created ${time(s.createdAt)} · ${s.size.messages} msgs / ${s.size.chars} chars${s.activity ? ` [${s.activity}]` : ""}${mode === "all" ? ` · cwd=${s.cwd}` : ""}`,
+          )
+          .join("\n")
+      : populated
+        ? "No indexed sessions match these filters. Try --all or adjust filters; run sess index for newer histories."
+        : "No indexed sessions yet. Run sess index to import local histories.";
+    return {
+      text: `scope=${mode}${cwd ? ` (${cwd})` : ""} · indexed only${latestImportAt !== null ? ` · latest indexed record ${time(latestImportAt)}` : ""} · showing ${sessions.length}\n\n${body}${sessions.length ? "\n\nRead one: sess read <session> --tail 8" : ""}`,
+      scope: { mode, cwd, excluded: exclude },
+      latestImportAt,
+      sessions,
+      nextCursor,
+      metrics: {
+        elapsedMs: Math.round(performance.now() - started),
+        sessions: sessions.length,
+      },
+    };
+  }
   async search(o: SearchOptions): Promise<Result> {
+    o = parseParameters(searchParameters, o);
+    if (o.scope === "all" && o.cwd !== undefined)
+      throw new Error("Use scope=all or cwd, not both");
+    if (o.before !== undefined && o.after !== undefined && o.after > o.before)
+      throw new Error("after must be at or before before");
+    if (o.in?.some((p) => p !== "dialogue") && (o.lexicalOnly || o.exact))
+      throw new Error(
+        "lexicalOnly/exact apply to indexed search, not source payload scans",
+      );
     o.signal?.throwIfAborted();
     const started = Date.now();
-    if (!o.query.trim() || o.query.length > 4000)
-      throw new Error("Query must contain 1–4000 characters");
+    if (o.in?.length && o.ops)
+      throw new Error(
+        "Use in for literal payload search or ops for indexed operation clues, not both",
+      );
+    if (o.in?.some((p) => p !== "dialogue")) return this.searchRaw(o);
     const parsed = parseSearchQuery(o.query);
     if (!parsed.query)
       throw new Error(
@@ -583,7 +666,7 @@ export class SessionService {
       );
     const query = parsed.query;
     const not = validateExclusions([...(o.not ?? []), ...parsed.not]);
-    const limit = bounded(o.limit, 5, 20);
+    const limit = o.limit ?? 5;
     const f: Filter = {
       sources: o.sources,
       cwd: o.scope === "all" ? undefined : (o.cwd ?? process.cwd()),
@@ -770,8 +853,12 @@ export class SessionService {
       not,
     };
     const lines: string[] = [
-      `scope=${scope.mode}${f.cwd ? ` cwd=${f.cwd} (exact)` : " (all projects)"}${o.ops ? " · dialogue+operations" : ""}${not.length ? ` · excluding segments containing ${JSON.stringify(not)}` : ""}`,
+      `scope=${scope.mode}${f.cwd ? ` cwd=${f.cwd} (exact)` : " (all projects)"} · ${o.ops ? "dialogue + indexed operation clues (not full tool payloads)" : "dialogue"}${not.length ? ` · excluding segments containing ${JSON.stringify(not)}` : ""}`,
     ];
+    if (o.ops)
+      lines.push(
+        "For commands or output text: search --in tool_calls/tool_results; within a known session: grep SESSION PATTERN --in tool_calls/tool_results.",
+      );
     const results: SearchHit[] = [];
     const slice = hits.slice(page.offset, page.offset + limit);
     for (const [i, h] of slice.entries()) {
@@ -944,7 +1031,7 @@ export class SessionService {
       lines.push(
         o.scope === "all"
           ? "No matching sessions."
-          : "No matching sessions in this directory. Use scope=all to search other projects.",
+          : "No matching sessions in this directory. Search all projects with --all (MCP: scope=all).",
       );
     const next =
       page.offset + slice.length < hits.length
@@ -977,55 +1064,251 @@ export class SessionService {
       },
     };
   }
+  private async searchRaw(o: SearchOptions): Promise<Result> {
+    const parts = o.in!;
+    const not = validateExclusions(o.not ?? []);
+    const cwd = o.scope === "all" ? undefined : (o.cwd ?? process.cwd());
+    const signature = hash(
+      JSON.stringify([
+        o.query,
+        parts,
+        cwd,
+        o.sources,
+        o.branches,
+        o.before,
+        o.after,
+        o.exclude,
+        not,
+      ]),
+    );
+    const page = o.cursor
+      ? this.store.parseCursor<{ sig: string; after: string }>(o.cursor)
+      : undefined;
+    if (page && page.sig !== signature)
+      throw new Error("Cursor does not match payload search");
+    const results: SearchHit[] = [];
+    const warnings: string[] = [];
+    const limit = o.limit ?? 5;
+    const needle = o.query.toLowerCase();
+    let scanned = 0,
+      unavailable = 0,
+      skipping = !!page,
+      next: string | undefined;
+    let last = "";
+    for (const info of this.store.scanSessions({
+      cwd,
+      sources: o.sources,
+      exclude: o.exclude,
+    })) {
+      o.signal?.throwIfAborted();
+      const sid = sessionId(info);
+      if (skipping) {
+        if (sid === page!.after) skipping = false;
+        continue;
+      }
+      if (results.length >= limit) {
+        next = this.store.cursor({ sig: signature, after: last });
+        break;
+      }
+      last = sid;
+      scanned++;
+      const found: { raw: RawMessage; ref: string; excerpt: string }[] = [];
+      try {
+        await this.resolveFresh(sid, true);
+        const fresh = this.store.getInfo(sid)!;
+        for await (const raw of (await this.adapter(info.source)).raw(
+          fresh,
+          parts,
+        )) {
+          o.signal?.throwIfAborted();
+          if (
+            (o.before !== undefined && raw.ts > o.before) ||
+            (o.after !== undefined && raw.ts < o.after)
+          )
+            continue;
+          const indexed =
+            this.store.message(sid, raw.nativeId) ??
+            this.store
+              .messages(sid, { after: raw.seq - 1, limit: 1, branches: "all" })
+              .find((m) => m.seq === raw.seq);
+          if (o.branches !== "all" && indexed && !indexed.active) continue;
+          const lower = raw.text.toLowerCase();
+          const offset = lower.indexOf(needle);
+          if (
+            offset < 0 ||
+            not.some((term) => lower.includes(term.toLowerCase()))
+          )
+            continue;
+          found.push({
+            raw,
+            ref: this.store.reference(sid, raw.nativeId, offset, raw.part),
+            excerpt: clipWithCount(
+              raw.text.slice(Math.max(0, offset - 100)),
+              600,
+            ),
+          });
+          if (found.length >= 3) break;
+        }
+      } catch (error) {
+        o.signal?.throwIfAborted();
+        unavailable++;
+        if (warnings.length < 3)
+          warnings.push(`${sid}: ${(error as Error).message}`);
+      }
+      if (!found.length) continue;
+      const first = found[0]!;
+      results.push({
+        sessionId: sid,
+        title: info.title,
+        cwd: info.cwd,
+        updatedAt: info.updatedAt,
+        size: this.store.sessionSize(sid),
+        firstSeq: first.raw.seq,
+        lastSeq: found.at(-1)!.raw.seq,
+        messageNumber: first.raw.seq,
+        role: first.raw.role,
+        ref: first.ref,
+        excerpt: found
+          .map(
+            (hit) =>
+              `#${hit.raw.seq} ${hit.raw.role} [${hit.raw.part}]\n${hit.excerpt}\nref=${hit.ref}`,
+          )
+          .join("\n\n"),
+        via: [...new Set(found.map((hit) => hit.raw.part))],
+        related: [],
+        relatedCount: 0,
+      });
+    }
+    if (skipping)
+      throw new Error(
+        "Payload search cursor session is no longer indexed; repeat the search",
+      );
+    const scope: NonNullable<Result["scope"]> = {
+      mode: cwd === undefined ? "all" : "cwd",
+      cwd,
+      not,
+    };
+    const text = [
+      `scope=${scope.mode}${cwd ? ` cwd=${cwd} (exact)` : " (all projects)"} · ${parts.join(",")} · literal, case-insensitive`,
+      `Reading source payloads of indexed sessions only; up to 3 hits/session. Scanned ${scanned}; unavailable ${unavailable}.${next ? " More sessions remain; continue with cursor." : ""}`,
+      ...results.map((hit, i) =>
+        searchResultBlock(
+          {
+            rank: i + 1,
+            session: hit.sessionId,
+            title: hit.title,
+            cwd: hit.cwd,
+            hit: hit.via.join(","),
+          },
+          hit.excerpt,
+        ),
+      ),
+      ...(results.length
+        ? []
+        : ["No matching source payloads in scanned sessions."]),
+    ].join("\n\n");
+    return {
+      text,
+      scope,
+      results,
+      warnings,
+      nextCursor: next,
+      coverage: { parts, indexedSessionsOnly: true, scanned, unavailable },
+      metrics: { scannedSessions: scanned, unavailableSessions: unavailable },
+    };
+  }
   async read(o: ReadOptions): Promise<Result> {
-    if (o.tail !== undefined && o.from !== undefined)
-      throw new Error("Use tail or from, not both");
+    o = parseParameters(readParameters, o);
+    if (o.ref && o.message !== undefined)
+      throw new Error("Use ref or message, not both");
+    if (o.tail !== undefined && o.limit !== undefined)
+      throw new Error(
+        "Use tail or limit, not both; tail already sets the message count",
+      );
+    if (o.tail !== undefined && o.mergeTools === false)
+      throw new Error("tail reads text messages only; omit mergeTools");
+    if (o.tail !== undefined && (o.from !== undefined || o.to !== undefined))
+      throw new Error("Use tail or from/to, not both");
     if (
-      (o.ref || o.turn !== undefined) &&
-      (o.tail !== undefined || o.from !== undefined)
+      (o.ref || o.message !== undefined) &&
+      (o.tail !== undefined || o.from !== undefined || o.to !== undefined)
     )
       throw new Error(
-        "tail/from apply to timelines, not message refs or turn reads",
+        "tail/from/to apply to timelines, not message refs or message reads",
       );
-    validateRole(o.role);
-    const tail = o.tail === undefined ? undefined : bounded(o.tail, 12, 100);
-    const from =
-      o.from === undefined
-        ? undefined
-        : bounded(o.from, 1, Number.MAX_SAFE_INTEGER);
-    const max = bounded(o.maxChars, o.view === "raw" ? 4000 : 1200, 40_000);
-    if (o.view && !["preview", "raw"].includes(o.view))
-      throw new Error("View must be preview or raw");
-    if (
-      !o.ref &&
-      o.turn === undefined &&
-      o.include?.some((p) => p !== "dialogue")
-    )
-      throw new Error(
-        "Timeline include requires a message: use --turn N --include tool_calls,tool_results or a tool ref",
-      );
+    const tail = o.tail;
+    const from = o.from;
     const r = o.ref ? this.store.parseReference(o.ref) : undefined;
+    if (
+      r?.part &&
+      r.part !== "dialogue" &&
+      o.in?.some((part) => part !== r.part)
+    )
+      throw new Error(
+        "ref selects one content part; use message or from/to with in to read other parts",
+      );
+    const toolTimeline =
+      o.view === "tools" ||
+      (r?.part && r.part !== "dialogue") ||
+      o.in?.some((part) => part !== "dialogue");
+    if (r?.part && r.part !== "dialogue" && o.view === undefined)
+      o = { ...o, view: "raw" };
+    if (
+      !toolTimeline &&
+      (o.ref || o.message !== undefined) &&
+      (o.limit !== undefined ||
+        o.role !== undefined ||
+        o.textOnly !== undefined ||
+        o.mergeTools === false)
+    )
+      throw new Error(
+        "limit/role/textOnly/mergeTools apply to timelines, not single-message reads",
+      );
+    const max = o.maxChars ?? (o.view === "raw" || toolTimeline ? 4000 : 1200);
+    if (
+      o.to !== undefined &&
+      (!Number.isSafeInteger(o.to) || o.to < (from ?? 1))
+    )
+      throw new Error("to must be a message number at or after from");
+    if (o.context !== undefined && (o.view !== "tools" || !o.ref))
+      throw new Error("context requires --view tools with a tool ref");
+    if (o.context !== undefined && r?.part !== "tool_calls")
+      throw new Error(
+        "context requires a tool-call ref; use from/to for message ranges",
+      );
+    if (
+      toolTimeline &&
+      (o.tail !== undefined || o.textOnly || o.mergeTools === false)
+    )
+      throw new Error(
+        "Tool reads use from/to or a tool ref, not tail/text-only/no-merge-tools",
+      );
     const sid = await this.resolveFresh(
-      r?.session ?? o.session ?? "",
+      r?.session ?? o.session ?? "current",
       o.refresh !== false,
     );
+    if (
+      r &&
+      o.session !== undefined &&
+      (await this.resolveSession(o.session, true)) !== sid
+    )
+      throw new Error("session and ref refer to different sessions");
     const info = this.store.getInfo(sid)!;
     const size = this.store.sessionSize(sid);
     const header = `[${sid}] ${short(info.title, 80)}\ncwd=${info.cwd} · ${size.messages} msgs / ${formatChars(size.chars)} chars${info.parentSessionId ? ` · forked-from=${info.parentSessionId}` : ""}\n`;
-    if (r?.part && r.part !== "dialogue")
-      return this.readRawReference(info, r, o, max, header);
-    if (r || o.turn !== undefined) {
+    if (toolTimeline) {
+      return this.readToolTimeline(info, o, max, header);
+    }
+    if (r || o.message !== undefined) {
       const m = r
         ? this.store.message(sid, r.message)
         : this.store
-            .messages(sid, { after: o.turn! - 1, limit: 1, branches: "all" })
-            .find((m) => m.seq === o.turn);
+            .messages(sid, { after: o.message! - 1, limit: 1, branches: "all" })
+            .find((m) => m.seq === o.message);
       if (!m)
         throw new Error(
           "Message not found; history may have changed or been removed",
         );
-      if (o.include?.some((p) => p !== "dialogue"))
-        return this.readRaw(info, m, o, max, header);
       let offset = r?.offset ?? 0;
       if (o.cursor) {
         const c = this.store.parseCursor<{
@@ -1067,9 +1350,8 @@ export class SessionService {
               preview,
             )
               .map((p) => `${p.text}\nref=${p.ref}`)
-              .join(
-                "\n\n",
-              )}\nRead a ref with view=raw for original text; turn=${m.seq} view=raw starts at message beginning.`,
+              .join("\n\n")}\nVerbatim: sess read --ref <ref> --view raw
+From start: sess read ${shellQuote(sid)} --message ${m.seq} --view raw`,
           };
         }
       }
@@ -1116,6 +1398,7 @@ export class SessionService {
         o.role,
         o.mergeTools !== false,
         o.view ?? "preview",
+        ...(o.to !== undefined ? [o.to] : []),
         ...(o.skipInjected ? [true] : []),
       ]),
     );
@@ -1137,7 +1420,7 @@ export class SessionService {
         (!Number.isSafeInteger(after.offset) || after.offset < 0))
     )
       throw new Error("Cursor does not match session or timeline filters");
-    const count = tail ?? bounded(o.count, 12, 100);
+    const count = tail ?? o.limit ?? 12;
     const lines = [header];
     const items: TimelineItem[] = [];
     let next: string | undefined;
@@ -1265,7 +1548,7 @@ export class SessionService {
       preview: m.injected ? undefined : preview,
       toolRead: m.tools.length
         ? {
-            command: `sess read ${shellQuote(sid)} --turn ${m.seq} --include tool_calls,tool_results`,
+            command: toolReadCommand(sid, m.seq, m.seq),
             through: m.seq,
           }
         : undefined,
@@ -1274,7 +1557,10 @@ export class SessionService {
   private *messageRows(
     sid: string,
     after: number,
-    o: Pick<ReadOptions, "branches" | "textOnly" | "role" | "skipInjected">,
+    o: Pick<
+      ReadOptions,
+      "branches" | "textOnly" | "role" | "skipInjected" | "to"
+    >,
   ): Generator<Message> {
     while (true) {
       const rows = this.store.messages(sid, {
@@ -1286,7 +1572,10 @@ export class SessionService {
         skipInjected: o.skipInjected,
       });
       if (!rows.length) return;
-      yield* rows;
+      for (const row of rows) {
+        if (o.to !== undefined && row.seq > o.to) return;
+        yield row;
+      }
       after = rows.at(-1)!.seq;
     }
   }
@@ -1321,6 +1610,11 @@ export class SessionService {
       else {
         pending.lastSeq = m.seq;
         pending.toolRead!.through = m.seq;
+        pending.toolRead!.command = toolReadCommand(
+          sid,
+          pending.firstSeq,
+          m.seq,
+        );
         pending.endRef = this.store.reference(sid, m.nativeId);
         pending.messageCount++;
         pending.toolCount += m.tools.length;
@@ -1330,134 +1624,199 @@ export class SessionService {
     }
     if (pending) yield pending;
   }
-  private async readRawReference(
+  private async readToolTimeline(
     info: SessionInfo,
-    r: ReturnType<typeof parseRef>,
     o: ReadOptions,
     max: number,
     header: string,
   ): Promise<Result> {
-    let offset = r.offset;
-    if (o.cursor) {
-      const c = this.store.parseCursor<{
-        sid: string;
-        mid: string;
-        offset: number;
-      }>(o.cursor);
-      if (
-        c.sid !== r.session ||
-        c.mid !== r.message ||
-        !Number.isSafeInteger(c.offset) ||
-        c.offset < 0
-      )
-        throw new Error("Cursor does not match raw message");
-      offset = c.offset;
-    }
-    for await (const raw of (await this.adapter(info.source)).raw(info, [
-      r.part as Part,
-    ])) {
-      if (raw.nativeId !== r.message) continue;
-      if (offset > raw.text.length)
-        throw new Error("Raw message changed; repeat the search");
-      const text = raw.text.slice(offset, offset + max);
-      const next =
-        offset + text.length < raw.text.length
-          ? this.store.cursor({
-              sid: r.session,
-              mid: r.message,
-              offset: offset + text.length,
-            })
+    const sid = sessionId(info);
+    const reference = o.ref ? this.store.parseReference(o.ref) : undefined;
+    const parts: Part[] = o.in ?? [
+      reference?.part && reference.part !== "dialogue"
+        ? (reference.part as Part)
+        : "tool_calls",
+    ];
+    const context =
+      o.view === "tools" && reference?.part === "tool_calls"
+        ? (o.context ?? 3)
+        : 0;
+    if (context && (parts.length !== 1 || parts[0] !== "tool_calls"))
+      throw new Error("Tool context reads tool_calls only; omit in");
+    const message =
+      reference && (!reference.part || reference.part === "dialogue")
+        ? this.store.message(sid, reference.message)
+        : o.message !== undefined
+          ? this.store
+              .messages(sid, {
+                after: o.message - 1,
+                limit: 1,
+                branches: "all",
+              })
+              .find((m) => m.seq === o.message)
           : undefined;
-      return {
-        session: sessionId(info),
-        raw: {
-          text,
-          messageNumber: raw.seq,
-          role: raw.role,
-          offset,
-          end: offset + text.length,
-          totalChars: raw.text.length,
-          remainingChars: raw.text.length - offset - text.length,
-          part: raw.part,
-          ref: o.ref,
-        },
-        text: `${header}#${raw.seq} ${raw.role} [${raw.part}] [original chars ${offset}-${offset + text.length}/${raw.text.length}]\n${text}${next ? `\n[Raw content continues; ${raw.text.length - offset - text.length} chars remaining]` : ""}`,
-        nextCursor: next,
-      };
-    }
-    throw new Error("Raw message no longer available");
-  }
-  private async readRaw(
-    info: SessionInfo,
-    m: Message,
-    o: ReadOptions,
-    max: number,
-    header: string,
-  ): Promise<Result> {
-    const sid = sessionId(info),
-      parts = o.include ?? ["dialogue"];
-    const signature = hash(JSON.stringify([sid, m.nativeId, parts]));
+    if (
+      ((reference && (!reference.part || reference.part === "dialogue")) ||
+        o.message !== undefined) &&
+      !message
+    )
+      throw new Error("Message not found");
+    const from = o.message ?? message?.seq ?? o.from ?? 1;
+    const to = o.message ?? message?.seq ?? o.to;
+    const signature = hash(
+      JSON.stringify([
+        sid,
+        from,
+        to,
+        parts,
+        o.ref,
+        context,
+        o.view,
+        o.branches,
+        o.role,
+      ]),
+    );
     const page = o.cursor
-      ? this.store.parseCursor<{ sig: string; offset: number }>(o.cursor)
-      : { sig: signature, offset: 0 };
+      ? this.store.parseCursor<{ sig: string; index: number; offset: number }>(
+          o.cursor,
+        )
+      : {
+          sig: signature,
+          index: 0,
+          offset: o.view === "raw" ? (reference?.offset ?? 0) : 0,
+        };
     if (
       page.sig !== signature ||
+      !Number.isSafeInteger(page.index) ||
+      page.index < 0 ||
       !Number.isSafeInteger(page.offset) ||
       page.offset < 0
     )
-      throw new Error("Cursor does not match raw read");
-    let skipped = 0,
-      text = "",
-      more = false;
-    for await (const raw of (await this.adapter(info.source)).raw(
-      info,
-      parts,
-    )) {
-      if (raw.seq !== m.seq) continue;
-      const chunk = `#${raw.seq} ${raw.role} [${raw.part}]\n${raw.text}\n`;
-      if (skipped + chunk.length <= page.offset) {
-        skipped += chunk.length;
-        continue;
+      throw new Error("Cursor does not match tool timeline");
+    const adapter = await this.adapter(info.source);
+    const service = this;
+    async function* selected(): AsyncGenerator<RawMessage> {
+      const before: RawMessage[] = [];
+      let found = false,
+        following = 0;
+      for await (const raw of adapter.raw(info, parts)) {
+        const indexed =
+          service.store.message(sid, raw.nativeId) ??
+          service.store
+            .messages(sid, { after: raw.seq - 1, limit: 1, branches: "all" })
+            .find((m) => m.seq === raw.seq);
+        if (
+          o.branches !== "all" &&
+          indexed &&
+          !indexed.active &&
+          !(reference?.part && o.view === "raw")
+        )
+          continue;
+        if (o.role && raw.role !== o.role) continue;
+        if (reference?.part && reference.part !== "dialogue") {
+          if (!found) {
+            if (raw.nativeId !== reference.message) {
+              before.push(raw);
+              if (before.length > context) before.shift();
+              continue;
+            }
+            found = true;
+            yield* before;
+            yield raw;
+            if (!context) return;
+          } else {
+            yield raw;
+            if (++following >= context) return;
+          }
+        } else {
+          if (raw.seq < from) continue;
+          if (to !== undefined && raw.seq > to) continue;
+          yield raw;
+        }
       }
-      const piece = chunk.slice(Math.max(0, page.offset - skipped));
-      const take = piece.slice(0, max - text.length);
-      text += take;
-      skipped += chunk.length;
-      if (take.length < piece.length) more = true;
+      if (reference?.part && reference.part !== "dialogue" && !found)
+        throw new Error("Raw message no longer available");
     }
-    if (page.offset > skipped)
-      throw new Error("Read offset exceeds raw message length");
-    const next = more
-      ? this.store.cursor({ sig: signature, offset: page.offset + text.length })
-      : undefined;
+    const entries: ToolEntry[] = [];
+    const lines = [
+      header,
+      o.view === "raw"
+        ? "[tool records · verbatim]"
+        : "[tool preview · clipped; read refs with --view raw for original payloads]",
+    ];
+    const limit = o.limit ?? 12;
+    let index = 0,
+      remaining = max,
+      next: string | undefined;
+    for await (const raw of selected()) {
+      const current = index++;
+      if (current < page.index) continue;
+      if (entries.length >= limit || remaining === 0) {
+        next = this.store.cursor({ sig: signature, index: current, offset: 0 });
+        break;
+      }
+      const offset = current === page.index ? page.offset : 0;
+      const original = o.view === "raw";
+      const chunk = original
+        ? raw.text.slice(offset, offset + remaining)
+        : toolPreview(raw, Math.min(400, remaining));
+      if (original && offset > raw.text.length)
+        throw new Error("Tool record changed; repeat the read");
+      const ref = this.store.reference(
+        sid,
+        raw.nativeId,
+        original ? offset : 0,
+        raw.part,
+      );
+      entries.push({
+        messageNumber: raw.seq,
+        part: raw.part,
+        ref,
+        text: chunk,
+        originalChars: raw.text.length,
+        ...(original
+          ? {
+              raw: {
+                offset,
+                end: offset + chunk.length,
+                remainingChars: raw.text.length - offset - chunk.length,
+              },
+            }
+          : {}),
+      });
+      lines.push(
+        `#${raw.seq} ${raw.role} [${raw.part}]${raw.nativeId === reference?.message ? " [anchor]" : ""}\n${chunk}\nref=${ref}`,
+      );
+      remaining = Math.max(0, remaining - chunk.length);
+      if (original && offset + chunk.length < raw.text.length) {
+        next = this.store.cursor({
+          sig: signature,
+          index: current,
+          offset: offset + chunk.length,
+        });
+        lines.push(
+          `[Record continues; ${raw.text.length - offset - chunk.length} chars remaining]`,
+        );
+        break;
+      }
+    }
+    if (!entries.length) lines.push("No matching records in this range.");
     return {
       session: sid,
-      raw: {
-        text,
-        messageNumber: m.seq,
-        offset: page.offset,
-        end: page.offset + text.length,
-        totalChars: skipped,
-        remainingChars: Math.max(0, skipped - page.offset - text.length),
-        part: parts.join(","),
-      },
-      text: `${header}${text}${next ? `\n[Raw content continues; ${skipped - page.offset - text.length} chars remaining]` : ""}`,
+      toolEntries: entries,
+      text: lines.join("\n"),
       nextCursor: next,
     };
   }
   async grep(o: GrepOptions): Promise<Result> {
-    if (!o.pattern || o.pattern.length > 2000)
-      throw new Error("Pattern must contain 1–2000 characters");
-    validateRole(o.role);
+    o = parseParameters(grepParameters, o);
     const not = validateExclusions(o.not ?? []);
     const sid = await this.resolveFresh(o.session, o.refresh !== false);
     const info = this.store.getInfo(sid)!;
     const parts = o.in ?? ["dialogue"];
-    const max = bounded(o.maxChars, 8000, 40_000),
-      limit = bounded(o.limit, 12, 100);
+    const max = o.maxChars ?? 8000,
+      limit = o.limit ?? 12;
     const context = o.context ?? 1;
-    if (!Number.isSafeInteger(context) || context < 0 || context > 10)
-      throw new Error("Context must be 0–10 lines");
     const signature = hash(
       JSON.stringify([
         sid,
@@ -1572,7 +1931,7 @@ export class SessionService {
     }
     if (!out.length) out.push("No matches.");
     return {
-      text: `[${sid}]\n${out.join("\n\n")}`,
+      text: `[${sid}] · searched ${parts.join(",")} ${raw ? "source payloads" : "indexed dialogue"}\n${out.join("\n\n")}${parts.includes("tool_calls") && hits.length ? "\n\nNearby calls: sess read --ref '<hit ref>' --view tools -C 3" : ""}`,
       nextCursor: next,
       session: sid,
       matches: hits,
@@ -1800,10 +2159,6 @@ function shortContext(
   return { text, originalChars, shownChars, omittedChars };
 }
 
-function validateRole(role?: string): void {
-  if (role && !["user", "assistant", "tool"].includes(role))
-    throw new Error("Role: user,assistant,tool");
-}
 function validateExclusions(terms: string[]): string[] {
   if (terms.length > 100 || terms.some((t) => !t.trim() || t.length > 2000))
     throw new Error(
@@ -1822,7 +2177,8 @@ function countTools(tools: string[]): Record<string, number> {
   return counts;
 }
 function toolReadHint(item: TimelineItem): string {
-  return item.toolRead
-    ? `Tools: ${item.toolRead.command}${item.toolRead.through > item.firstSeq ? `\nRepeat --turn for messages through #${item.toolRead.through}.` : ""}`
-    : "";
+  return item.toolRead ? `Tools: ${item.toolRead.command}` : "";
+}
+function toolReadCommand(sid: string, from: number, to: number): string {
+  return `sess read ${shellQuote(sid)} --from ${from} --to ${to} --view tools --in tool_calls,tool_results`;
 }

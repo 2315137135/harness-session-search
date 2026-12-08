@@ -37,6 +37,8 @@ Windows 下请在运行 sess 的同一终端确认 `codex --version` 可用。Wi
 ## 命令行
 
 ```sh
+sess list --limit 5
+sess list --exclude current --limit 1
 sess search '关键词' --all --limit 3
 sess read --ref '<搜索结果中的 ref>' --view raw
 sess grep '<会话ID>' '关键词' -C 1
@@ -44,9 +46,32 @@ sess read '<会话ID>' --tail 8
 sess info '<会话ID>'
 ```
 
-CLI 搜索默认只查当前目录，`--all` 查全部目录，`--source pi,codex` 限定来源。查询可用 `-排除词` 或 `--not '排除文本'` 过滤检索段；记得用过的工具、skill 或目录时，加 `--ops` 搜索操作线索。
+无关键词时用 `list` 浏览会话，有关键词时用 `search` 找会话；`grep` 找消息、`read` 看内容、`info` 看来源与恢复命令。`sess <命令> --help` 按用途展示参数与示例。
 
-`read` 默认显示预览，`--view raw` 读取原文；长内容用输出中的 cursor 继续。全局 `--json` 返回结构化结果。更多参数见 `sess <命令> --help`。
+`list` 默认列当前目录，支持 `--all`、`--cwd`、`--source`、`--exclude` 和日期筛选；固定按最后更新时间倒序，日期两端均包含。`--exclude current --limit 1` 找本目录最近更新的其他会话，需要宿主绑定。默认每页 10 条，上限 50；只读已索引元数据，新会话需显式 `sess index`。`latest indexed record` 仅表示最近一条记录的导入时间，不保证全库已更新。保留参数用 cursor 翻页；期间若有并发导入，可能跳过或重复条目，需完整视图时从首页重读。
+
+| 参数                                    | 统一含义                                                      |
+| --------------------------------------- | ------------------------------------------------------------- |
+| `-n, --limit N`                         | 一页返回多少项：search 是会话，grep 是命中窗口，read 是展示项 |
+| `--in dialogue,tool_calls,tool_results` | 选择内容，默认对话；指定后只读取或搜索选中的部分              |
+| `--message N` / `--from N --to M`       | 单条消息 / 消息范围，终点包含在内                             |
+| `--cursor TOKEN`                        | 保留原参数继续下一页                                          |
+
+CLI 搜索默认只查当前目录，`--all` 查全部目录，`--cwd` 指定一个目录；后两者互斥。`--source pi,codex` 限定来源，`--before` / `--after` 限定日期。查询可用 `-排除词` 或重复的 `--not '文本'` 过滤内容，`--exclude` 排除整场会话。
+
+`--ops` 加搜工具、skill 和目录的索引摘要。`search '文本' --in tool_calls` / `--in tool_results` 按字面子串扫描已索引会话的源记录，忽略大小写，会比索引搜索慢；输出报告扫描范围与不可读来源，每场最多显示 3 个命中。已知会话时用 `grep` 查工具原文。
+
+`read` 默认给预览，`--view raw` 读取原文，`--view tools` 显示紧凑工具记录。全局 `--json` 返回结构化结果。按需展开：
+
+```sh
+sess read '<会话ID>' --from 20 --to 25 --view tools
+sess read --ref '<工具调用 ref>' --view tools -C 3
+sess read '<会话ID>' --from 20 --to 25 --view raw --in tool_calls,tool_results --max-chars 4000
+```
+
+`read --limit` 按展示项计数，合并工具块算一项；`--tail N` 选择末尾 N 条正文消息，自行决定数量，不与 `--limit` 合用。`-C` 在 grep 中是前后各 N 行，在工具 ref 的 tools 视图中是前后各 N 次调用。`--in` 读取工具记录时按原始记录分页；消息与范围使用相同视图：`--view tools` 查看紧凑预览，`--view raw` 读取完整记录。
+
+数字、枚举和互斥参数在 CLI 与 MCP 中遵循相同校验，超出上限会报错。
 
 ## Agent skill
 
@@ -54,11 +79,34 @@ CLI 搜索默认只查当前目录，`--all` 查全部目录，`--source pi,code
 sess skill show             # 查看随包技能
 sess skill install          # 安装到 ~/.agents/skills/sess
 sess skill install --force  # 覆盖已有技能
+sess skill install sess-dict # 可选：安装跨会话导航词典技能
 ```
 
 安装后重新加载技能或启动新会话，Pi 可用 `/reload`。技能指导 Agent 先搜索、再按需读取原文，见 [SKILL.md](skills/sess/SKILL.md)。
 
 `sess current` 获取宿主绑定的当前会话；未自动绑定时，可设置 `SESS_SESSION_ID=来源:原生ID`。绑定规则见 [操作参考](skills/sess/references/operations.md)。
+
+## 跨会话导航词典
+
+`sess dict` 维护给 Agent 使用的跨会话术语与项目导航词典，区分 `global`（全局）与 `local`（按 git 主仓库共享，包含所有 worktree），词条可记录更具体的目录、检索关键词与简短说明。
+
+```sh
+sess dict                              # 查看极简目录（按 @dir 分组去重；global + 当前 git 仓库 local）
+sess dict --names                      # 仅列出分组词条名（词条较多时极省 token）
+sess dict list --all                   # 查看全局与所有本地项目词条
+sess dict get '声呐成像'                # 查看完整卡片、检索提示与最近编辑会话
+sess dict set '声呐成像' \
+  -s '旋转扫描距离场(RangeScan)，非相机模型' \
+  -d '/path/to/worktree/chengdu' \
+  -q 'RangeScan,水面模型' \
+  -b '核心为 beam 级时间戳的 RangeScan；最新进展用 sess search 搜。'
+sess dict set '成都项目' --global -s '管道水下小车仿真' -d '/path/to/worktree/chengdu'
+sess dict rm '声呐成像'                 # 删除本地词条（删全局需加 --global）
+```
+
+词条独立保存在数据目录的 `dict/` 下（`global.json` 与 `local/<hash>.json`），不依赖会话索引。`summary` 限 120 字符，`body` 默认限 300 个 Unicode 字符（可用正整数环境变量 `SESS_DICT_MAX_CHARS` 调整），支持 `--stdin` 写入正文及局部更新（未传字段原样保留）。每次创建或更新时，工具会自动在 `history` 中记录最近 5 场已绑定的编辑会话（未绑定会话时自动降级，不阻塞写入），方便追溯修改原因；追查最新进展则直接按词条名或检索词执行 `sess search --all`。
+
+安装 `sess-dict` 技能后，Agent 会在新会话或遇到项目黑话时先扫极简目录、按需展开卡片并跳转检索原文。
 
 ## 可选语义搜索
 
@@ -76,7 +124,7 @@ sess config embedding --disable # 关闭语义搜索
 
 数据默认保存在 `~/.local/share/session-search`，可用 `SESS_DATA_DIR` 或 `--data-dir` 修改。索引保存问答正文，工具原文依赖源会话。检索和读取不启动代理轮次，不修改源会话；TUI 的恢复操作会启动原生 CLI。
 
-需要 MCP 时，将客户端的服务命令设为 `sess`、参数设为 `["mcp"]`。提供 `search_sessions`、`read_session`、`search_session`、`session_info`；MCP 不自动导入历史，当前会话绑定来自服务进程环境。
+需要 MCP 时，将客户端的服务命令设为 `sess`、参数设为 `["mcp"]`。提供 `list_sessions`、`search_sessions`、`read_session`、`search_session`、`session_info`、`list_dict`、`get_dict`；MCP 不自动导入历史，当前会话绑定来自服务进程环境。
 
 ## 开发
 

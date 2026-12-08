@@ -33,25 +33,9 @@ export function parseRef(value: string): Ref {
     throw new Error("Invalid reference");
   return { session: v[0], message: v[1], offset: v[2], part: v[3] };
 }
-export function cursor(value: unknown): string {
-  return Buffer.from(JSON.stringify(value)).toString("base64url");
-}
-export function parseCursor<T>(value: string): T {
-  return JSON.parse(Buffer.from(value, "base64url").toString());
-}
 export function short(text: string, max: number): string {
   const s = text.replace(/\s+/g, " ").trim();
   return clipWithCount(s, max);
-}
-export function bounded(
-  n: number | undefined,
-  fallback: number,
-  max: number,
-): number {
-  if (n === undefined) return fallback;
-  if (!Number.isSafeInteger(n) || n <= 0)
-    throw new Error("Limit must be a positive integer");
-  return Math.min(n, max);
 }
 export function estimateTokens(text: string): number {
   let cjk = 0;

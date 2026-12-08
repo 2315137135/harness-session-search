@@ -113,7 +113,11 @@ if (backend === "new") {
     const p =
       action === "search"
         ? { query: args.query, scope: "all", topK: args.limit ?? 5 }
-        : { ...args, session: args.session?.replace(/^pi:/, "") };
+        : {
+            ...args,
+            turn: args.message,
+            session: args.session?.replace(/^pi:/, ""),
+          };
     const r = await tools
       .get(name)
       .execute("bench", p, undefined, undefined, { cwd: evalCwd });

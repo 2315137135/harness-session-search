@@ -11,7 +11,7 @@ import type {
 import { sessionId } from "./types.js";
 import { PROJECTION_VERSION } from "./segments.js";
 import { OPERATIONS_VERSION } from "./operations.js";
-import { hash, parseCursor, parseRef, ref, type Ref } from "./util.js";
+import { hash, parseRef, ref, type Ref } from "./util.js";
 
 export function tokenize(text: string): string[] {
   const out: string[] = [];
@@ -57,6 +57,14 @@ export interface RankedSegment {
   segment: SegmentRow;
   score: number;
 }
+export interface ListedSession extends SessionInfo {
+  indexedAt: number | null;
+  size: { messages: number; chars: number };
+}
+export interface ListPosition {
+  updatedAt: number;
+  id: string;
+}
 
 export class Store {
   readonly db: DatabaseSync;
@@ -77,6 +85,8 @@ export class Store {
         title TEXT NOT NULL, cwd TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL,
         locator TEXT NOT NULL, stamp TEXT NOT NULL, projection TEXT NOT NULL, capabilities TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS sessions_source_cwd ON sessions(source,cwd);
+      CREATE INDEX IF NOT EXISTS sessions_updated_id ON sessions(updated_at DESC,id DESC);
+      CREATE INDEX IF NOT EXISTS sessions_cwd_updated_id ON sessions(cwd,updated_at DESC,id DESC);
       CREATE TABLE IF NOT EXISTS session_metadata(session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
         native TEXT NOT NULL, indexed_at REAL NOT NULL);
       CREATE TABLE IF NOT EXISTS session_relations(session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
@@ -157,7 +167,11 @@ export class Store {
       .get(id);
     return r ? infoFrom(r) : undefined;
   }
-  recent(f: Pick<Filter, "sources" | "cwd">, limit = 60): SessionInfo[] {
+  recent(
+    f: Pick<Filter, "sources" | "cwd" | "before" | "after" | "exclude">,
+    limit = 60,
+    position?: ListPosition,
+  ): ListedSession[] {
     const where: string[] = [];
     const args: (string | number)[] = [];
     if (f.cwd !== undefined) {
@@ -168,12 +182,63 @@ export class Store {
       where.push(`s.source IN (${f.sources.map(() => "?").join(",")})`);
       args.push(...f.sources);
     }
+    if (f.after !== undefined) {
+      where.push("s.updated_at>=?");
+      args.push(f.after);
+    }
+    if (f.before !== undefined) {
+      where.push("s.updated_at<=?");
+      args.push(f.before);
+    }
+    if (f.exclude?.length) {
+      where.push(`s.id NOT IN (${f.exclude.map(() => "?").join(",")})`);
+      args.push(...f.exclude);
+    }
+    if (position) {
+      where.push("(s.updated_at<? OR (s.updated_at=? AND s.id<?))");
+      args.push(position.updatedAt, position.updatedAt, position.id);
+    }
     return this.db
       .prepare(
-        `SELECT s.* FROM sessions s ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY s.updated_at DESC,s.id LIMIT ?`,
+        `SELECT s.*,r.parent_id,r.activity,r.message_count,r.text_chars,n.indexed_at
+         FROM sessions s LEFT JOIN session_relations r ON r.session_id=s.id
+         LEFT JOIN session_metadata n ON n.session_id=s.id
+         ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+         ORDER BY s.updated_at DESC,s.id DESC LIMIT ?`,
       )
       .all(...args, Math.max(1, Math.min(100, limit)))
-      .map(infoFrom);
+      .map((r) => ({
+        ...infoFrom(r),
+        indexedAt: r.indexed_at == null ? null : Number(r.indexed_at),
+        size: {
+          messages: Number(r.message_count ?? 0),
+          chars: Number(r.text_chars ?? 0),
+        },
+      }));
+  }
+  *scanSessions(
+    f: Pick<Filter, "sources" | "cwd" | "exclude">,
+  ): Generator<SessionInfo> {
+    const where: string[] = [];
+    const args: string[] = [];
+    if (f.cwd !== undefined) {
+      where.push("cwd=?");
+      args.push(f.cwd);
+    }
+    if (f.sources?.length) {
+      where.push(`source IN (${f.sources.map(() => "?").join(",")})`);
+      args.push(...f.sources);
+    }
+    if (f.exclude?.length) {
+      where.push(`id NOT IN (${f.exclude.map(() => "?").join(",")})`);
+      args.push(...f.exclude);
+    }
+    for (const row of this.db
+      .prepare(
+        `SELECT id FROM sessions ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY created_at DESC,id`,
+      )
+      .all(...args))
+      yield this.getInfo(row.id as string)!;
   }
   resolve(value: string): string {
     if (!value.trim())
@@ -219,7 +284,6 @@ export class Store {
     return id;
   }
   parseReference(value: string): Ref {
-    if (!value.startsWith("r.")) return parseRef(value);
     const row = this.db
       .prepare("SELECT target FROM read_refs WHERE id=?")
       .get(value) as { target: string } | undefined;
@@ -243,7 +307,6 @@ export class Store {
     return id;
   }
   parseCursor<T>(value: string): T {
-    if (!value.startsWith("c.")) return parseCursor<T>(value);
     const row = this.db
       .prepare("SELECT payload FROM navigation_cursors WHERE id=?")
       .get(value) as { payload: string } | undefined;

@@ -86,9 +86,16 @@ test("TUI worker reads recent/search/timeline/raw/metadata and closes without re
   client.search(client.nextId(), { ...q, query: "needle" });
   await ready;
   assert.equal(received.at(-1)!.phase, "keyword");
+  ready = new Promise<void>((r, j) => {
+    resolve = r;
+    reject = j;
+  });
+  client.search(client.nextId(), { ...q, scope: "all", query: "needle" });
+  await ready;
+  assert.equal(received.at(-1)!.phase, "keyword");
   const [timeline, raw, info] = await Promise.all([
     client.request({ type: "read", session: "pi:newest", from: 1 }),
-    client.request({ type: "message", session: "pi:newest", turn: 1 }),
+    client.request({ type: "message", session: "pi:newest", message: 1 }),
     client.request({ type: "info", session: "pi:newest" }),
   ]);
   assert.ok(timeline.messages?.[0].text.includes("原文"));

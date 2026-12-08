@@ -41,6 +41,7 @@
     "dist/src/**/*.js",
     "dist/package.json",
     "skills/sess",
+    "skills/sess-dict",
     "README.md",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",

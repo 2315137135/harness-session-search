@@ -99,6 +99,24 @@ test("CLI wires exclusions, tool blocks, dialogue filters, metadata refs and str
         ])
       ).stdout,
     );
+  const listed = await cli(
+    "list",
+    "--cwd",
+    dir,
+    "--source",
+    "pi",
+    "--after",
+    "1970-01-01T00:00:00.005Z",
+    "--before",
+    "1970-01-01T00:00:00.005Z",
+  );
+  assert.equal(listed.sessions[0].sessionId, "pi:cli");
+  assert.deepEqual(
+    (await cli("list", "--all", "--exclude", "pi:cli")).sessions,
+    [],
+  );
+  await assert.rejects(cli("list", "--limit", "51"), /limit/);
+  await assert.rejects(cli("list", "--all", "--cwd", dir), /scope=all or cwd/);
   const search = await cli(
     "search",
     "needle -deja",
@@ -129,7 +147,7 @@ test("CLI wires exclusions, tool blocks, dialogue filters, metadata refs and str
     "pi:cli",
     "--from",
     "2",
-    "--count",
+    "--limit",
     "2",
     "--no-refresh",
   );
@@ -141,12 +159,32 @@ test("CLI wires exclusions, tool blocks, dialogue filters, metadata refs and str
     ],
   );
   assert.equal(timeline.messages[0].toolCount, 3);
+  const singleMessage = await cli(
+    "read",
+    "pi:cli",
+    "--message",
+    "4",
+    "--in",
+    "dialogue",
+    "--view",
+    "raw",
+    "--no-refresh",
+  );
+  assert.equal(singleMessage.raw.text, original);
+  for (const [args, error] of [
+    [["read", "pi:cli", "--message", "abc"], /message/],
+    [["read", "pi:cli", "--limit", "101"], /limit/],
+    [["read", "pi:cli", "--tail", "2", "--limit", "1"], /tail or limit/],
+    [["search", "needle", "--all", "--cwd", dir], /scope=all or cwd/],
+    [["index", "--vectors", "--limit", "0"], /limit/],
+  ] as const)
+    await assert.rejects(cli(...args), error);
   const expanded = await cli(
     "read",
     "pi:cli",
     "--from",
     "2",
-    "--count",
+    "--limit",
     "2",
     "--no-merge-tools",
     "--no-refresh",
@@ -183,7 +221,7 @@ test("CLI wires exclusions, tool blocks, dialogue filters, metadata refs and str
     "pi:cli",
     "--from",
     "4",
-    "--count",
+    "--limit",
     "1",
     "--view",
     "raw",
@@ -211,4 +249,34 @@ test("CLI wires exclusions, tool blocks, dialogue filters, metadata refs and str
   const metadata = await cli("info", reference!, "--no-refresh");
   assert.equal(metadata.info.sourceFile, file);
   assert.deepEqual(metadata.info.resume.argv, ["pi", "--session", file]);
+});
+
+test("CLI help separates retrieval from maintenance and groups read options by purpose", async () => {
+  const help = async (...args: string[]) =>
+    (
+      await execute(process.execPath, [
+        "--import",
+        "tsx",
+        resolve("src/cli.ts"),
+        ...args,
+        "--help",
+      ])
+    ).stdout;
+  const root = await help();
+  assert.ok(
+    root.indexOf("Search & read:") < root.indexOf("Maintenance & integration:"),
+  );
+  assert.match(root, /Start here:/);
+  const read = await help("read");
+  for (const heading of [
+    "Position",
+    "View & content:",
+    "Pagination & budget:",
+    "Timeline filters & source:",
+    "Examples:",
+  ])
+    assert.ok(read.includes(heading));
+  assert.match(read, /--message <n>/);
+  assert.match(read, /-n, --limit <n>/);
+  assert.doesNotMatch(read, /--(?:count|turn|include) </);
 });

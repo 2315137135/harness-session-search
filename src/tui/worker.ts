@@ -63,7 +63,7 @@ try {
                 : request.type === "message"
                   ? await service.read({
                       session: request.session,
-                      turn: request.turn,
+                      message: request.message,
                       view: "raw",
                       maxChars: 40_000,
                       refresh: false,
@@ -74,7 +74,7 @@ try {
                       from: request.from,
                       view: request.full ? "raw" : "preview",
                       skipInjected: request.full,
-                      count: 24,
+                      limit: 24,
                       maxChars: request.full ? 40_000 : 24_000,
                       refresh: false,
                       cursor: request.cursor,

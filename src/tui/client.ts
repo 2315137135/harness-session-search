@@ -111,7 +111,7 @@ export class TuiClient {
           cursor?: string;
           full?: boolean;
         }
-      | { type: "message"; session: string; turn: number; cursor?: string },
+      | { type: "message"; session: string; message: number; cursor?: string },
   ): Promise<Result> {
     const id = this.nextId();
     await this.ready;

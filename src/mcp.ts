@@ -1,17 +1,26 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { z } from "zod";
+import packageInfo from "../package.json" with { type: "json" };
+import {
+  searchParameters,
+  readParameters,
+  grepParameters,
+  infoParameters,
+  listParameters,
+  dictListParameters,
+  dictGetParameters,
+} from "./parameters.js";
 import type { Config } from "./config.js";
 import { SessionService, type Result } from "./service.js";
 import { resultText } from "./presentation.js";
+import { getDict, listDict } from "./dict.js";
 
-const part = z.enum(["dialogue", "tool_calls", "tool_results"]);
-const role = z.enum(["user", "assistant", "tool"]).optional();
-const not = z.array(z.string().min(1).max(2000)).max(100).optional();
-const branches = z.enum(["active", "all"]).optional();
 export async function serve(cfg: Config): Promise<void> {
   const service = new SessionService(cfg);
-  const server = new McpServer({ name: "session-search", version: "0.1.0" });
+  const server = new McpServer({
+    name: "session-search",
+    version: packageInfo.version,
+  });
   const wrap = (run: () => Promise<Result>) =>
     run()
       .then((r) => ({
@@ -22,40 +31,34 @@ export async function serve(cfg: Config): Promise<void> {
         content: [{ type: "text" as const, text: (e as Error).message }],
         isError: true,
       }));
+  const wrapPlain = (
+    run: () => Promise<{ text: string } & Record<string, unknown>>,
+  ) =>
+    run()
+      .then((r) => ({
+        content: [{ type: "text" as const, text: r.text }],
+        structuredContent: { ...r },
+      }))
+      .catch((e) => ({
+        content: [{ type: "text" as const, text: (e as Error).message }],
+        isError: true,
+      }));
+  server.registerTool(
+    "list_sessions",
+    {
+      description:
+        "List indexed sessions by most recently updated, without a query. Default: current cwd, limit=10 (max 50). scope=all lists all projects; filter by cwd, sources, after/before (inclusive updatedAt), exclude (full IDs or current; errors if unbound). Returns session IDs for read_session. Reads indexed metadata only; never imports histories. latestImportAt is the latest individual import, not proof of complete coverage. Continue with cursor and the same arguments; concurrent index updates may skip or repeat entries, so restart for a complete view.",
+      inputSchema: listParameters,
+      annotations: { readOnlyHint: true, destructiveHint: false },
+    },
+    async (o) => wrap(() => service.list(o)),
+  );
   server.registerTool(
     "search_sessions",
     {
       description:
-        "Find past Pi/Codex/Claude conversations by meaning and exact terms. Set ops=true when remembering tools, skills or accessed directories; this also searches operation clues. Default scope is this server's cwd. Results collapse identical dialogue passages across sessions, preferring source-reported active or latest and showing related alternatives with lengths. These are short leads; use read_session on a returned ref to verify. Pass scope=all when the project is unknown.",
-      inputSchema: {
-        query: z.string().min(1).max(4000),
-        ops: z.boolean().optional(),
-        scope: z.enum(["cwd", "all"]).optional(),
-        cwd: z.string().optional(),
-        sources: z.array(z.enum(["pi", "codex", "claude"])).optional(),
-        limit: z.number().int().min(1).max(20).optional(),
-        cursor: z.string().optional(),
-        branches,
-        before: z
-          .number()
-          .describe(
-            "Segments starting at or before this timestamp (epoch milliseconds)",
-          )
-          .optional(),
-        after: z
-          .number()
-          .describe(
-            "Segments ending at or after this timestamp (epoch milliseconds)",
-          )
-          .optional(),
-        not: not.describe(
-          'Exclude matching segments containing any literal text, case-insensitive; query also accepts -word and -"phrase"',
-        ),
-        exclude: z
-          .array(z.string())
-          .describe("Full source:session IDs to exclude")
-          .optional(),
-      },
+        "Find past sessions by terms and meaning. Default: current cwd, indexed dialogue. scope=all searches all projects; ops=true adds indexed tool/skill/directory clues. in=[tool_calls] or [tool_results] scans source payloads literally (case-insensitive, indexed sessions only, slower, up to 3 hits/session); coverage reports unreadable sources. Verify hits with read_session on a returned ref.",
+      inputSchema: searchParameters,
       annotations: { readOnlyHint: true, destructiveHint: false },
     },
     async (o) => wrap(() => service.search(o)),
@@ -64,41 +67,8 @@ export async function serve(cfg: Config): Promise<void> {
     "read_session",
     {
       description:
-        "Read a session timeline (tail/from select a range), or a message using ref/turn. session=current requires explicit host environment binding. Default preview preserves Markdown section headings and clips bodies with per-section refs. Use view=raw for verbatim text, including timelines; raw pages continue within messages with cursor and same arguments. Explicit include on a ref/turn expands tools; omitted include reads dialogue only. Tool-only messages and blocks provide tool expansion commands.",
-      inputSchema: {
-        session: z.string().optional(),
-        ref: z.string().optional(),
-        view: z.enum(["preview", "raw"]).optional(),
-        turn: z.number().int().positive().optional(),
-        count: z
-          .number()
-          .int()
-          .positive()
-          .max(100)
-          .describe("Timeline display items; a merged tool block counts as one")
-          .optional(),
-        role,
-        textOnly: z.boolean().optional(),
-        mergeTools: z
-          .boolean()
-          .describe("Merge consecutive tool-only messages, default true")
-          .optional(),
-        tail: z
-          .number()
-          .int()
-          .positive()
-          .max(100)
-          .describe(
-            "Last N text messages, excluding tool-only messages and injected context",
-          )
-          .optional(),
-        from: z.number().int().positive().optional(),
-        cursor: z.string().optional(),
-        maxChars: z.number().int().positive().max(40000).optional(),
-        branches,
-        include: z.array(part).optional(),
-        refresh: z.boolean().optional(),
-      },
+        "Read a timeline, message or ref. Position: tail, ref, message (#N), or from/to (inclusive). Without session or ref, use bound current. view: preview (default), raw (verbatim), tools (compact records with refs). in selects content parts. On a tool-call ref with view=tools, context selects preceding/following calls. limit caps page items; a merged tool block counts as one. tail sets its own count. Continue with cursor and the same arguments.",
+      inputSchema: readParameters,
       annotations: { readOnlyHint: true, destructiveHint: false },
     },
     async (o) => wrap(() => service.read(o)),
@@ -107,24 +77,8 @@ export async function serve(cfg: Config): Promise<void> {
     "search_session",
     {
       description:
-        "Search inside one conversation for exact words, paths or errors. Default literal matching, dialogue only. Overlapping or adjacent contexts within a message merge into one window with all hit line numbers; limit counts windows. Use in=[tool_results] to inspect execution output when supported. Hits provide refs for read_session. Tool refs can be read directly; their content type is encoded in the ref. Continue with cursor and same arguments.",
-      inputSchema: {
-        session: z.string(),
-        pattern: z.string().min(1).max(2000),
-        role,
-        not: not.describe(
-          "Exclude messages containing any literal text, case-insensitive",
-        ),
-        match: z.enum(["literal", "regex"]).optional(),
-        ignoreCase: z.boolean().optional(),
-        in: z.array(part).optional(),
-        context: z.number().int().min(0).max(10).optional(),
-        limit: z.number().int().positive().max(100).optional(),
-        cursor: z.string().optional(),
-        branches,
-        maxChars: z.number().int().positive().max(40000).optional(),
-        refresh: z.boolean().optional(),
-      },
+        "Find literal text or regex inside one session. Defaults: literal match, dialogue, context=1 line. Overlapping contexts merge; limit counts windows. in=[tool_calls] or [tool_results] searches commands or output. Read returned refs with read_session; tool refs encode their content part. Continue with cursor and the same arguments.",
+      inputSchema: grepParameters,
       annotations: { readOnlyHint: true, destructiveHint: false },
     },
     async (o) => wrap(() => service.grep(o)),
@@ -134,13 +88,32 @@ export async function serve(cfg: Config): Promise<void> {
     {
       description:
         "Read source metadata, native ID, source file, branches, index timestamp and a copyable resume command. Never resumes or starts a session. Accepts a session ID, current, Pi path or ref; unavailable sources return cached metadata with warnings.",
-      inputSchema: {
-        session: z.string().optional(),
-        refresh: z.boolean().optional(),
-      },
+      inputSchema: infoParameters,
       annotations: { readOnlyHint: true, destructiveHint: false },
     },
     async (o) => wrap(() => service.info(o.session, o.refresh)),
+  );
+  server.registerTool(
+    "list_dict",
+    {
+      description:
+        "List the compact cross-session navigation dictionary (global + shared git local scope by default). Shows one-line summaries and optional target directories for project jargon and active topics, ordered by most recently updated. Use get_dict to inspect one card.",
+      inputSchema: dictListParameters,
+      annotations: { readOnlyHint: true, destructiveHint: false },
+    },
+    async (o) =>
+      wrapPlain(async () => ({ ...(await listDict(cfg.dataDir, o)) })),
+  );
+  server.registerTool(
+    "get_dict",
+    {
+      description:
+        "Read one navigation dictionary card: concise summary, bounded body, target directory, suggested search terms, and auto-recorded recent editing sessions. Checks local (shared by git root) then global unless scope is specified.",
+      inputSchema: dictGetParameters,
+      annotations: { readOnlyHint: true, destructiveHint: false },
+    },
+    async (o) =>
+      wrapPlain(async () => ({ ...(await getDict(cfg.dataDir, o)) })),
   );
   let closing = false;
   const close = async () => {

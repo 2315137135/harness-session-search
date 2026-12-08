@@ -79,7 +79,7 @@ const system =
       ? `
 补充操作约定：
 - 历史检索不需要先执行 current。第一次 search 先取 3 条；命中目标会话后优先 grep 或读取返回的 ref，避免反复扩大全局搜索。
-- --from/--tail --view raw 可以逐字读取时间线；只核对第 N 条消息时，使用 --turn N --view raw 或 read --ref REF --view raw。
+- --from/--tail --view raw 可以逐字读取时间线；只核对第 N 条消息时，使用 --message N --view raw 或 read --ref REF --view raw。
 - 题目要求的原话、首版范围和恢复命令都有证据后即可结束；不需要额外证明工具名称首次出现的时间或追溯整段设计史。`
       : ""
   }`;
