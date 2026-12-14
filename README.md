@@ -1,6 +1,6 @@
 # harness-session-search
 
-在终端搜索、浏览和恢复本机 Pi、Codex、Claude Code、Antigravity CLI（agy）和 dsh 会话，也可供 Agent 找回历史上下文。
+在终端搜索、浏览本机 Pi、Codex、Claude Code、Antigravity App／CLI 和 dsh 会话，也可供 Agent 找回历史上下文；支持恢复有原生启动入口的会话。
 
 ## 安装
 
@@ -22,9 +22,11 @@ sess list --all --source dsh
 sess read 'antigravity:<原生ID>' --tail 8
 ```
 
-Antigravity CLI 默认读取 `~/.gemini/antigravity-cli`，dsh 默认读取 `~/.dsh/sessions`，支持 dsh v0–v4 的官方格式转换。两者直接只读本地历史，读取时无需启动原生 CLI；恢复会话分别需要 `agy`、`dsh`。Antigravity 编辑器历史不在支持范围内。缺少默认数据目录时跳过该来源，格式不兼容或源文件损坏时报告错误。
+Antigravity 的 App 和 CLI 共用 `antigravity` 来源与正文解析器。默认扫描 `~/.gemini/antigravity` 和 `~/.gemini/antigravity-cli`，按原生会话 ID 合并，跟随汇总记录的 `app_data_dir` 定位正文；重复记录优先使用正文文件存在的副本，再比较更新时间。CLI 会话通过 `agy` 恢复；App 会话支持阅读、搜索和工具记录，需在 App 中打开，`info` 会说明自动恢复不可用的原因。Antigravity IDE 不在默认扫描范围内。
 
-自定义位置可在索引目录中的 `config.json` 设置 `roots.antigravity` 和 `roots.dsh`，分别指向 Antigravity CLI 数据目录和 dsh 的 `sessions` 目录。`current` 通过 `SESS_SESSION_ID=antigravity:<原生ID>` 或 `SESS_SESSION_ID=dsh:<原生ID>` 显式绑定。
+dsh 默认读取 `~/.dsh/sessions`，支持 v0–v4 的官方格式转换，恢复需要 `dsh`。两个来源均只读本地历史，读取时无需启动原生应用。缺少默认数据目录时跳过，格式不兼容或源文件损坏时报告错误。
+
+自定义位置可在索引目录中的 `config.json` 设置 `roots.antigravity` 和 `roots.dsh`，分别指向 Antigravity 汇总数据库所在目录和 dsh 的 `sessions` 目录。设置 `roots.antigravity` 后仅扫描指定汇总目录，仍跟随其中的 `app_data_dir` 引用；相对目录名从汇总目录的父目录解析，绝对路径直接使用。`current` 通过 `SESS_SESSION_ID=antigravity:<原生ID>` 或 `SESS_SESSION_ID=dsh:<原生ID>` 显式绑定。
 
 Windows 下请在运行 sess 的同一终端确认 `codex --version` 可用。Windows 与 WSL 的历史目录通常各自独立；搜索无结果时，先运行 `sess index --source codex --no-embed` 检查导入错误，再用 `sess search '关键词' --all` 排除当前目录筛选的影响。
 

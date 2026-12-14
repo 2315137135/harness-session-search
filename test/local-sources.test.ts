@@ -20,7 +20,7 @@ import { config } from "../src/config.js";
 import { SESSION_ID } from "../src/types.js";
 import { source, listParameters, parseParameters } from "../src/parameters.js";
 import { FilterBar } from "../src/tui/filters.js";
-import { safe } from "../src/tui/view.js";
+import { metadataText, safe } from "../src/tui/view.js";
 import { sessionTarget } from "../src/session-target.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -57,26 +57,40 @@ const message = (...fields: Buffer[]) => Buffer.concat(fields);
 function metadata(time = 1) {
   return pb(5, pb(1, pb(1, time)));
 }
-async function agyFixture(root: string) {
+async function agyFixture(
+  root: string,
+  options: {
+    id?: string;
+    title?: string;
+    updatedAt?: string;
+    appDataDir?: string;
+    transcript?: boolean;
+  } = {},
+) {
+  const id = options.id ?? "agy-1";
   await mkdir(join(root, "conversations"), { recursive: true });
   const summary = new DatabaseSync(join(root, "conversation_summaries.db"));
   summary.exec(
-    `CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT, last_modified_time TEXT, parent_conversation_id TEXT, not_fully_idle INTEGER, step_count INTEGER)`,
+    `CREATE TABLE IF NOT EXISTS conversation_summaries(conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT, last_modified_time TEXT, parent_conversation_id TEXT, not_fully_idle INTEGER, step_count INTEGER, app_data_dir TEXT)`,
   );
   summary
-    .prepare("INSERT INTO conversation_summaries VALUES(?,?,?,?,?,?,?)")
+    .prepare(
+      "INSERT OR REPLACE INTO conversation_summaries VALUES(?,?,?,?,?,?,?,?)",
+    )
     .run(
-      "agy-1",
-      "needle Antigravity",
+      id,
+      options.title ?? "needle Antigravity",
       '["file:///project"]',
-      "2026-12-08T01:00:00Z",
+      options.updatedAt ?? "2026-12-08T01:00:00Z",
       "parent",
       0,
       3,
+      options.appDataDir ?? "",
     );
   summary.close();
-  const path = join(root, "conversations", "agy-1.db"),
-    db = new DatabaseSync(path);
+  const path = join(root, "conversations", `${id}.db`);
+  if (options.transcript === false) return path;
+  const db = new DatabaseSync(path);
   db.exec(
     "CREATE TABLE steps(idx INTEGER PRIMARY KEY,step_type INTEGER,status INTEGER,step_format INTEGER,step_payload BLOB)",
   );
@@ -294,6 +308,228 @@ test("Antigravity retains structured tool text and rejects truncated protobufs",
       ),
     /truncated/,
   );
+});
+
+test("Antigravity merges App and CLI summaries and resolves mirrored storage without duplicate IDs", async (t) => {
+  const base = await temporary(t),
+    app = join(base, "antigravity"),
+    cli = join(base, "antigravity-cli");
+  const appFile = await agyFixture(app, {
+    id: "app-1",
+    appDataDir: "antigravity",
+  });
+  const cliFile = await agyFixture(cli, {
+    id: "cli-1",
+    appDataDir: "antigravity-cli",
+  });
+  await agyFixture(app, {
+    id: "cli-1",
+    appDataDir: "antigravity-cli",
+    transcript: false,
+    title: "new mirrored title",
+    updatedAt: "2026-12-14T00:00:00Z",
+  });
+  const adapter = new AntigravityAdapter({ roots: [app, cli] });
+  const infos = await collect(adapter.discover());
+  assert.equal(infos.length, 2);
+  const appInfo = infos.find((i) => i.nativeId === "app-1")!,
+    cliInfo = infos.find((i) => i.nativeId === "cli-1")!;
+  assert.equal(appInfo.locator, appFile);
+  assert.equal(appInfo.native?.surface, "app");
+  assert.equal(cliInfo.locator, cliFile);
+  assert.equal(cliInfo.native?.surface, "cli");
+  assert.equal(cliInfo.title, "new mirrored title");
+  assert.equal(cliInfo.native?.summaryRoot, app);
+  assert.equal((await adapter.load(appInfo)).calls?.length, 1);
+  assert.equal((await adapter.load(cliInfo)).calls?.length, 1);
+  assert.deepEqual(
+    (await collect(adapter.discover({ ids: ["cli-"] }))).map((i) => i.nativeId),
+    ["cli-1"],
+  );
+  assert.deepEqual(await collect(adapter.discover({ ids: [] })), []);
+  const overridden = await collect(adapter.discover({ root: app }));
+  assert.equal(
+    overridden.find((i) => i.nativeId === "cli-1")!.locator,
+    cliFile,
+  );
+  assert.equal((await adapter.inspect(cliInfo)).locator, cliFile);
+  assert.deepEqual(await readdir(join(app, "conversations")), ["app-1.db"]);
+});
+
+test("Antigravity keeps readable duplicates and refreshes a session after its storage moves", async (t) => {
+  const base = await temporary(t),
+    app = join(base, "antigravity"),
+    cli = join(base, "antigravity-cli");
+  const cliFile = await agyFixture(cli, { id: "shared" });
+  const adapter = new AntigravityAdapter({ roots: [app, cli] });
+  const original = (await adapter.lookup("shared"))!;
+  await agyFixture(app, {
+    id: "shared",
+    appDataDir: "missing-store",
+    transcript: false,
+    updatedAt: "2026-12-14T00:00:00Z",
+  });
+  assert.equal((await adapter.lookup("shared"))!.locator, cliFile);
+  const file = await agyFixture(app, {
+    id: "shared",
+    appDataDir: "antigravity",
+    updatedAt: "2026-12-14T01:00:00Z",
+  });
+  const fresh = await adapter.inspect(original);
+  assert.equal(fresh.locator, file);
+  assert.equal(fresh.native?.surface, "app");
+  assert.notEqual(fresh.stamp, original.stamp);
+  await rm(cliFile);
+  assert.equal(
+    (await collect(adapter.raw(original, ["dialogue"])))[0].text,
+    "find needle",
+  );
+  assert.equal((await adapter.load(original)).info.locator, file);
+});
+
+test("Antigravity handles single installations, absolute/custom storage, missing files and corrupt summaries", async (t) => {
+  const base = await temporary(t),
+    app = join(base, "antigravity"),
+    cli = join(base, "antigravity-cli");
+  const adapter = new AntigravityAdapter({ roots: [app, cli] });
+  await assert.rejects(collect(adapter.discover()), /not installed/);
+  await agyFixture(app, { appDataDir: "antigravity" });
+  assert.equal((await collect(adapter.discover())).length, 1);
+  await assert.rejects(collect(adapter.discover({ root: cli })), {
+    code: "ENOENT",
+  });
+  const custom = join(base, "custom archive");
+  const stored = await agyFixture(custom, { id: "absolute" });
+  await agyFixture(app, {
+    id: "absolute",
+    appDataDir: custom,
+    transcript: false,
+  });
+  assert.equal((await adapter.lookup("absolute"))!.locator, stored);
+  const missing = await agyFixture(app, {
+    id: "missing",
+    appDataDir: "antigravity",
+    transcript: false,
+  });
+  const info = (await adapter.lookup("missing"))!;
+  assert.equal(info.locator, missing);
+  await assert.rejects(adapter.load(info), { code: "ENOENT" });
+  await mkdir(cli, { recursive: true });
+  await writeFile(join(cli, "conversation_summaries.db"), "broken database");
+  await assert.rejects(collect(adapter.discover()), /database/);
+});
+
+test("Antigravity rejects relative storage escapes", async (t) => {
+  const base = await temporary(t),
+    app = join(base, "antigravity");
+  await agyFixture(app, { appDataDir: "../outside", transcript: false });
+  await assert.rejects(
+    collect(new AntigravityAdapter({ roots: [app] }).discover()),
+    /Invalid.*app_data_dir/,
+  );
+});
+
+test("Antigravity App shares service navigation with CLI and reports resume separately from source availability", async (t) => {
+  const base = await temporary(t),
+    app = join(base, "antigravity"),
+    cli = join(base, "antigravity-cli");
+  await agyFixture(app, { id: "app-1", appDataDir: "antigravity" });
+  await agyFixture(cli, { id: "cli-1", appDataDir: "antigravity-cli" });
+  await agyFixture(app, {
+    id: "cli-1",
+    appDataDir: "antigravity-cli",
+    transcript: false,
+  });
+  const adapter = new AntigravityAdapter({ roots: [app, cli] });
+  const service = new SessionService(config({ dataDir: join(base, "index") }));
+  t.after(() => service.close());
+  service.adapter = async () => adapter;
+  const indexed = await service.index({ sources: ["antigravity"] });
+  assert.deepEqual(indexed.errors, []);
+  assert.equal(indexed.imported, 2);
+  assert.equal((await service.index({ sources: ["antigravity"] })).skipped, 2);
+  assert.equal(
+    (await service.list({ scope: "all", sources: ["antigravity"] })).sessions!
+      .length,
+    2,
+  );
+  const hits = (
+    await service.search({
+      query: "needle",
+      scope: "all",
+      sources: ["antigravity"],
+      lexicalOnly: true,
+    })
+  ).results!;
+  assert.equal(
+    hits
+      .flatMap((h) => [h.sessionId, ...h.related.map((i) => i.sessionId)])
+      .includes("antigravity:app-1"),
+    true,
+  );
+  const info = (await service.info("antigravity:app-1")).info!;
+  assert.equal(info.sourceAvailable, true);
+  assert.equal(info.native.surface, "app");
+  assert.equal(info.resume, null);
+  assert.match(info.resumeUnavailableReason!, /Antigravity App/);
+  assert.match(metadataText(info), /\*\*界面\*\*  App/);
+  assert.doesNotMatch(metadataText(info), /来源不可用/);
+  assert.match(
+    (await service.info("antigravity:app-1")).text,
+    /resume=unavailable; Automatic resume/,
+  );
+  assert.match(
+    (await service.info("antigravity:cli-1")).info!.resume!.command,
+    /agy --conversation cli-1/,
+  );
+  const raw = await service.read({
+    session: "antigravity:app-1",
+    view: "raw",
+    in: ["tool_results"],
+  });
+  assert.match(raw.text, /needle result/);
+  assert.match(
+    (await service.grep({ session: "antigravity:app-1", pattern: "needle" }))
+      .text,
+    /needle/,
+  );
+  await service.close();
+  const execute = promisify(execFile);
+  const args = [
+    "--import",
+    "tsx",
+    fileURLToPath(new URL("../src/cli.ts", import.meta.url)),
+    "--data-dir",
+    join(base, "index"),
+    "--json",
+  ];
+  const cliInfo = JSON.parse(
+    (await execute(process.execPath, [...args, "info", "antigravity:app-1"]))
+      .stdout,
+  ).info;
+  assert.equal(cliInfo.sourceAvailable, true);
+  assert.equal(cliInfo.resume, null);
+  assert.equal(cliInfo.native.surface, "app");
+  const client = new Client({ name: "app-test", version: "1" });
+  try {
+    await client.connect(
+      new StdioClientTransport({
+        command: process.execPath,
+        args: [...args, "mcp"],
+      }),
+    );
+    const response = await client.callTool({
+      name: "session_info",
+      arguments: { session: "antigravity:app-1" },
+    });
+    assert.equal(response.isError, undefined);
+    const metadata = (response.structuredContent as any).info;
+    assert.equal(metadata.sourceAvailable, true);
+    assert.equal(metadata.resume, null);
+    assert.match(metadata.resumeUnavailableReason, /Antigravity App/);
+  } finally {
+    await client.close();
+  }
 });
 
 test("Antigravity detects committed WAL changes and refuses unsupported protobuf layouts", async (t) => {

@@ -1,6 +1,6 @@
 {
   "name": "harness-session-search",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -37,7 +37,7 @@
     "prettier": "3.6.2",
     "tsx": "^4.20.0"
   },
-  "description": "Search, browse and resume local Pi, Codex, Claude Code, Antigravity CLI and dsh sessions",
+  "description": "Search and browse local Pi, Codex, Claude Code, Antigravity App/CLI and dsh sessions, with native resume where supported",
   "files": [
     "bin/sess",
     "dist/src/**/*.js",

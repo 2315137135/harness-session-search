@@ -941,7 +941,9 @@ export async function openTui(
   }
   async function handoff(info: SessionMetadata) {
     if (!info.resume) {
-      setMessage("源会话不可用，请按 m 查看元信息");
+      setMessage(
+        info.resumeUnavailableReason ?? "源会话不可用，请按 m 查看元信息",
+      );
       return;
     }
     suspended = true;
@@ -1034,7 +1036,9 @@ export async function openTui(
           return;
         }
         if (!info.resume) {
-          setMessage("来源不可用，按 m 查看源文件信息");
+          setMessage(
+            info.resumeUnavailableReason ?? "来源不可用，按 m 查看源文件信息",
+          );
           return;
         }
         if (action === "resume") await handoff(info);

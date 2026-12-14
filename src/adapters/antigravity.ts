@@ -1,6 +1,6 @@
 import { access } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { hash } from "../util.js";
 import type {
@@ -23,8 +23,18 @@ import {
   stepPayload,
 } from "./antigravity-proto.js";
 
-function rootPath(root?: string): string {
-  return resolve(root ?? join(homedir(), ".gemini", "antigravity-cli"));
+function defaultRoots(): string[] {
+  return ["antigravity", "antigravity-cli"].map((name) =>
+    join(homedir(), ".gemini", name),
+  );
+}
+function storageRoot(summaryRoot: string, value: unknown): string {
+  const directory = text(value);
+  if (!directory) return summaryRoot;
+  if (isAbsolute(directory)) return resolve(directory);
+  if (directory === "." || directory === ".." || /[/\\]/.test(directory))
+    throw new Error(`Invalid Antigravity app_data_dir: ${directory}`);
+  return resolve(dirname(summaryRoot), directory);
 }
 function workspace(value: unknown): string {
   let values: unknown;
@@ -44,78 +54,143 @@ function milliseconds(value: unknown): number {
 
 export class AntigravityAdapter implements Adapter {
   readonly source = "antigravity" as const;
+  private readonly roots: string[];
+  constructor(options: { roots?: readonly string[] } = {}) {
+    this.roots = [
+      ...new Set(
+        (options.roots ?? defaultRoots()).map((root) => resolve(root)),
+      ),
+    ];
+  }
   async *discover(options: DiscoverOptions = {}): AsyncIterable<SessionInfo> {
-    const root = rootPath(options.root),
-      path = join(root, "conversation_summaries.db");
-    try {
-      await access(path);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT" && !options.root)
-        throw new MissingLocalSource("Antigravity history is not installed");
-      throw error;
-    }
-    const rows = await sqliteSnapshot(path, (db) =>
-      options.ids?.length === 1
-        ? db
-            .prepare(
-              "SELECT * FROM conversation_summaries WHERE conversation_id LIKE ? ORDER BY last_modified_time DESC",
-            )
-            .all(`%${options.ids[0]}%`)
-        : db
-            .prepare(
-              "SELECT * FROM conversation_summaries ORDER BY last_modified_time DESC",
-            )
-            .all(),
+    yield* this.discoverRoots(
+      options.root ? [resolve(options.root)] : this.roots,
+      options.ids,
+      !!options.root,
     );
-    for (const row of rows) {
-      const id = text(row.conversation_id);
-      if (options.ids && !options.ids.some((fragment) => id.includes(fragment)))
-        continue;
-      // Missing transcript files remain discoverable so an existing index is not pruned.
-      const file = join(root, "conversations", `${id}.db`);
-      if (!id || id.includes("/") || id.includes("\\") || id === "..")
-        throw new Error("Invalid Antigravity conversation ID");
-      let stamp: string;
+  }
+  private async *discoverRoots(
+    roots: string[],
+    ids?: string[],
+    required = false,
+  ): AsyncIterable<SessionInfo> {
+    const sessions = new Map<string, SessionInfo>();
+    const stamps = new Map<string, string>();
+    let found = false;
+    for (const summaryRoot of roots) {
+      const path = join(summaryRoot, "conversation_summaries.db");
       try {
-        stamp = await revision(file);
+        await access(path);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        stamp = "missing";
+        if ((error as NodeJS.ErrnoException).code === "ENOENT" && !required)
+          continue;
+        throw error;
       }
-      const updatedAt = milliseconds(row.last_modified_time);
-      yield {
-        source: this.source,
-        nativeId: id,
-        title: text(row.title),
-        cwd: workspace(row.workspace_uris),
-        createdAt: 0,
-        updatedAt,
-        locator: file,
-        parentSessionId: text(row.parent_conversation_id) || undefined,
-        activity: row.not_fully_idle ? "active" : "idle",
-        stamp: hash(
-          JSON.stringify([
-            stamp,
-            row.title,
-            row.workspace_uris,
-            row.last_modified_time,
-            row.parent_conversation_id,
-            row.not_fully_idle,
-          ]),
-        ),
-        native: { path: file, root, stepCount: row.step_count },
-      };
+      found = true;
+      const rows = await sqliteSnapshot(path, (db) =>
+        ids?.length === 1
+          ? db
+              .prepare(
+                "SELECT * FROM conversation_summaries WHERE conversation_id LIKE ? ORDER BY last_modified_time DESC",
+              )
+              .all(`%${ids[0]}%`)
+          : db
+              .prepare(
+                "SELECT * FROM conversation_summaries ORDER BY last_modified_time DESC",
+              )
+              .all(),
+      );
+      for (const row of rows) {
+        const id = text(row.conversation_id);
+        if (ids && !ids.some((fragment) => id.includes(fragment))) continue;
+        if (!id || id.includes("/") || id.includes("\\") || id === "..")
+          throw new Error("Invalid Antigravity conversation ID");
+        const root = storageRoot(summaryRoot, row.app_data_dir);
+        const file = join(root, "conversations", `${id}.db`);
+        let stamp = stamps.get(file);
+        if (stamp === undefined) {
+          try {
+            stamp = await revision(file);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+            stamp = "missing";
+          }
+          stamps.set(file, stamp);
+        }
+        const updatedAt = milliseconds(row.last_modified_time);
+        const prior = sessions.get(id);
+        // A mirrored summary can outlive its transcript; prefer a readable copy before comparing dates.
+        if (prior) {
+          const priorMissing = stamps.get(prior.locator) === "missing";
+          const missing = stamp === "missing";
+          if (
+            (!priorMissing && missing) ||
+            (priorMissing === missing && prior.updatedAt >= updatedAt)
+          )
+            continue;
+        }
+        sessions.set(id, {
+          source: this.source,
+          nativeId: id,
+          title: text(row.title),
+          cwd: workspace(row.workspace_uris),
+          createdAt: 0,
+          updatedAt,
+          locator: file,
+          parentSessionId: text(row.parent_conversation_id) || undefined,
+          activity: row.not_fully_idle ? "active" : "idle",
+          stamp: hash(
+            JSON.stringify([
+              stamp,
+              row.title,
+              row.workspace_uris,
+              row.last_modified_time,
+              row.parent_conversation_id,
+              row.not_fully_idle,
+              file,
+            ]),
+          ),
+          native: {
+            path: file,
+            root,
+            summaryRoot,
+            discoveryRoots: roots,
+            surface:
+              basename(root) === "antigravity"
+                ? "app"
+                : basename(root) === "antigravity-ide"
+                  ? "ide"
+                  : "cli",
+            stepCount: row.step_count,
+          },
+        });
+      }
     }
+    if (!found)
+      throw new MissingLocalSource("Antigravity history is not installed");
+    yield* [...sessions.values()].sort(
+      (a, b) =>
+        b.updatedAt - a.updatedAt || a.nativeId.localeCompare(b.nativeId),
+    );
   }
   async lookup(id: string, root?: string): Promise<SessionInfo | undefined> {
     for await (const info of this.discover({ root, ids: [id] }))
       if (info.nativeId === id) return info;
   }
   async inspect(info: SessionInfo): Promise<SessionInfo> {
-    const fresh = await this.lookup(info.nativeId, text(info.native?.root));
-    if (!fresh)
-      throw new Error(`Antigravity session not found: ${info.nativeId}`);
-    return fresh;
+    const storedRoots = info.native?.discoveryRoots;
+    const oldRoot = text(info.native?.root);
+    const roots =
+      Array.isArray(storedRoots) &&
+      storedRoots.length &&
+      storedRoots.every((r) => typeof r === "string")
+        ? (storedRoots as string[])
+        : oldRoot && !defaultRoots().includes(oldRoot)
+          ? [oldRoot]
+          : this.roots;
+    for await (const fresh of this.discoverRoots(roots, [info.nativeId]))
+      if (fresh.nativeId === info.nativeId) return fresh;
+    throw new Error(`Antigravity session not found: ${info.nativeId}`);
   }
   private async read(info: SessionInfo): Promise<LocalTranscript> {
     const before = await revision(info.locator);
@@ -220,7 +295,7 @@ export class AntigravityAdapter implements Adapter {
     return (await this.read(await this.inspect(info))).transcript();
   }
   async *raw(info: SessionInfo, parts: Part[]): AsyncIterable<RawMessage> {
-    const data = await this.read(info);
+    const data = await this.read(await this.inspect(info));
     for (const row of data.raw) if (parts.includes(row.part)) yield row;
   }
   async close(): Promise<void> {}

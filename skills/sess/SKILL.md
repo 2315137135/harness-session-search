@@ -1,7 +1,7 @@
 ---
 name: sess
 description: >-
-  用 sess CLI 浏览近期或当前工作区的会话、找上一场会话、回顾当前会话，或搜索 Pi、Codex、Claude、Antigravity CLI、dsh 历史原话与决策。
+  用 sess CLI 浏览近期或当前工作区的会话、找上一场会话、回顾当前会话，或搜索 Pi、Codex、Claude、Antigravity App／CLI、dsh 历史原话与决策。
   在用户要看历史会话、提到先前讨论，或继续任务时缺少约束、结论和未完成事项时使用。
 ---
 

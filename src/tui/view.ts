@@ -295,6 +295,11 @@ export function metadataText(info: SessionMetadata): string {
     "## 会话元信息",
     `**标题**  ${oneLine(info.title)}`,
     `**来源**  ${info.source}`,
+    ...(info.source === "antigravity" && info.native.surface
+      ? [
+          `**界面**  ${info.native.surface === "app" ? "App" : info.native.surface === "cli" ? "CLI" : info.native.surface}`,
+        ]
+      : []),
     `**会话 ID**  ${info.sessionId}`,
     `**原生 ID**  ${info.nativeId}`,
     `**工作目录**  ${info.cwd}`,
@@ -308,7 +313,7 @@ export function metadataText(info: SessionMetadata): string {
     "## 恢复命令",
     info.resume
       ? "```sh\n" + info.resume.command + "\n```"
-      : "来源不可用，无法恢复",
+      : (info.resumeUnavailableReason ?? "来源不可用，无法恢复"),
   ]
     .map(safe)
     .join("\n\n");

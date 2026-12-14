@@ -190,6 +190,7 @@ export interface SessionMetadata {
   branches: { branch: string; active: boolean; messages: number }[];
   capabilities: Record<string, boolean>;
   resume: { cwd: string; argv: string[]; command: string } | null;
+  resumeUnavailableReason?: string;
   native: Record<string, unknown>;
 }
 export type {
@@ -523,14 +524,20 @@ export class SessionService {
         "SELECT branch,active,count(*) messages FROM messages WHERE session_id=? GROUP BY branch,active ORDER BY min(seq)",
       )
       .all(sid) as { branch: string; active: number; messages: number }[];
-    const resume =
+    const resumeUnavailableReason =
       sourceAvailable === false
-        ? null
-        : {
-            cwd: info.cwd,
-            argv,
-            command: `${info.cwd ? `cd ${shellQuote(info.cwd)} && ` : ""}${argv.map(shellQuote).join(" ")}`,
-          };
+        ? "Source cannot be accessed"
+        : info.source === "antigravity" &&
+            ["app", "ide"].includes(String(native.surface))
+          ? `Automatic resume is unavailable for Antigravity ${native.surface === "app" ? "App" : "IDE"}; open the conversation in that application using native ID ${info.nativeId}`
+          : undefined;
+    const resume = resumeUnavailableReason
+      ? null
+      : {
+          cwd: info.cwd,
+          argv,
+          command: `${info.cwd ? `cd ${shellQuote(info.cwd)} && ` : ""}${argv.map(shellQuote).join(" ")}`,
+        };
     const data: SessionMetadata = {
       sessionId: sid,
       source: info.source,
@@ -550,10 +557,11 @@ export class SessionService {
       branches: branches.map((b) => ({ ...b, active: !!b.active })),
       capabilities: JSON.parse(capabilities.capabilities),
       resume,
+      ...(resumeUnavailableReason ? { resumeUnavailableReason } : {}),
       native,
     };
     return {
-      text: `[${sid}] ${info.title}\ncwd=${info.cwd}\nsource=${info.source} native-id=${info.nativeId}\nlocator=${info.locator}\nsource-file=${sourceFile ?? "not exposed by source"}\nsource-available=${sourceAvailable ?? "unknown"}\ncreated=${new Date(info.createdAt).toISOString()} updated=${new Date(info.updatedAt).toISOString()}\nindexed=${metadata ? new Date(metadata.indexed_at).toISOString() : "unknown"}\n${data.size.messages} msgs / ${data.size.chars} chars\nbranches=${JSON.stringify(data.branches)}\ncapabilities=${JSON.stringify(data.capabilities)}${info.parentSessionId ? `\nparent=${info.parentSessionId}` : ""}${info.activity ? `\nactivity=${info.activity}` : ""}\nresume=${resume?.command ?? "unavailable; source cannot be accessed"}\nnative=${JSON.stringify(native, null, 2)}`,
+      text: `[${sid}] ${info.title}\ncwd=${info.cwd}\nsource=${info.source} native-id=${info.nativeId}\nlocator=${info.locator}\nsource-file=${sourceFile ?? "not exposed by source"}\nsource-available=${sourceAvailable ?? "unknown"}\ncreated=${new Date(info.createdAt).toISOString()} updated=${new Date(info.updatedAt).toISOString()}\nindexed=${metadata ? new Date(metadata.indexed_at).toISOString() : "unknown"}\n${data.size.messages} msgs / ${data.size.chars} chars\nbranches=${JSON.stringify(data.branches)}\ncapabilities=${JSON.stringify(data.capabilities)}${info.parentSessionId ? `\nparent=${info.parentSessionId}` : ""}${info.activity ? `\nactivity=${info.activity}` : ""}\nresume=${resume?.command ?? `unavailable; ${resumeUnavailableReason}`}\nnative=${JSON.stringify(native, null, 2)}`,
       session: sid,
       info: data,
       warnings: sourceError
