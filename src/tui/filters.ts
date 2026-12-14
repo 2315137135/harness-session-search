@@ -13,6 +13,9 @@ import {
   pathLabel,
   filterValue,
 } from "./view.js";
+import { SOURCES } from "../types.js";
+
+const sourceOptions = ["all", ...SOURCES];
 
 export class FilterBar implements Component {
   compact = false;
@@ -30,7 +33,10 @@ export class FilterBar implements Component {
   ) {}
   invalidate() {}
   cycle(group: number) {
-    this.change(group, (this.values()[group] + 1) % [2, 4][group]);
+    this.change(
+      group,
+      (this.values()[group] + 1) % [2, sourceOptions.length][group],
+    );
   }
   height(width: number) {
     return this.render(width).length;
@@ -49,13 +55,13 @@ export class FilterBar implements Component {
         group: index,
       });
       const options = index
-        ? ["all", "pi", "codex", "claude"]
+        ? sourceOptions
         : [
             "全部目录",
             `当前目录 ${pathLabel(process.cwd(), Math.max(1, size - 26))}`,
           ];
       // Small terminals keep both filters available as cycle buttons.
-      const cycling = this.compact || size < (index ? 30 : 33);
+      const cycling = this.compact || size < (index ? 66 : 33);
       const choices = cycling
         ? [values[index]]
         : options.map((_, value) => value);
@@ -89,7 +95,7 @@ export class FilterBar implements Component {
       let text = "";
       for (const [index, label, key] of [
         [0, values[0] ? "当前" : "全部", "d"],
-        [1, ["all", "pi", "codex", "claude"][values[1]], "s"],
+        [1, sourceOptions[values[1]], "s"],
       ] as const) {
         const token = `${filterValue(label)} ${shortcut(key, "")} `;
         this.hits.push({

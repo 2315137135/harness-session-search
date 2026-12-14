@@ -1,13 +1,14 @@
 import { isAbsolute, resolve } from "node:path";
 import { createReadStream } from "node:fs";
 import { createInterface } from "node:readline";
+import { SESSION_ID } from "./types.js";
 
 export function sessionTarget(value: string): string {
   if (value !== "current") return value;
   const { SESS_SESSION_ID, CODEX_THREAD_ID, PI_SESSION_FILE, PI_SESSION_ID } =
     process.env;
   if (SESS_SESSION_ID) {
-    if (!/^(pi|codex|claude):[^\s]+$/.test(SESS_SESSION_ID))
+    if (!SESSION_ID.test(SESS_SESSION_ID))
       throw new Error("SESS_SESSION_ID must be a full source:session-id");
     return SESS_SESSION_ID;
   }
@@ -47,7 +48,7 @@ export async function sessionIdentity(value: string): Promise<string> {
       input.destroy();
     }
   }
-  if (!/^(pi|codex|claude):[^\s]+$/.test(target))
+  if (!SESSION_ID.test(target))
     throw new Error(
       "Expected current, a full source:session-id, or an absolute Pi JSONL path",
     );

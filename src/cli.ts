@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { SOURCES } from "./types.js";
 import { Command } from "commander";
 import { config } from "./config.js";
 import type { SessionService, Result } from "./service.js";
@@ -9,7 +10,7 @@ import { resultText } from "./presentation.js";
 
 const program = new Command()
   .name("sess")
-  .description("Browse, search, read and resume Pi, Codex and Claude sessions")
+  .description("Browse, search, read and resume local coding sessions")
   .version(packageInfo.version)
   .addHelpText(
     "after",
@@ -92,7 +93,10 @@ program
   )
   .option("--all", "List every project; default is current cwd")
   .option("--cwd <path>", "Exact originating directory")
-  .option("--source <sources>", "Sources: pi,codex,claude (comma-separated)")
+  .option(
+    "--source <sources>",
+    `Sources: ${SOURCES.join(",")} (comma-separated)`,
+  )
   .option("--after <date>", "Updated at or after this date (inclusive)")
   .option("--before <date>", "Updated at or before this date (inclusive)")
   .option("--exclude <ids>", "Comma-separated full session IDs or current")
@@ -138,7 +142,10 @@ program
     "Literal source payload scan: tool_calls,tool_results (indexed sessions only; may be slower)",
   )
   .option("--cwd <path>", "Exact originating directory")
-  .option("--source <sources>", "Sources: pi,codex,claude (comma-separated)")
+  .option(
+    "--source <sources>",
+    `Sources: ${SOURCES.join(",")} (comma-separated)`,
+  )
   .option("-n, --limit <n>", "Sessions per page (1-20, default: 5)", Number)
   .option("--cursor <cursor>", "Continue a page with the same arguments")
   .option("--branches <scope>", "active or all (default: active)")

@@ -1,4 +1,6 @@
-export type Source = "pi" | "codex" | "claude";
+export const SOURCES = ["pi", "codex", "claude", "antigravity", "dsh"] as const;
+export type Source = (typeof SOURCES)[number];
+export const SESSION_ID = new RegExp(`^(?:${SOURCES.join("|")}):[^\\s]+$`);
 export type Role = "user" | "assistant" | "tool";
 export type Part = "dialogue" | "tool_calls" | "tool_results";
 

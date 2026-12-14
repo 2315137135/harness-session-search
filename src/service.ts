@@ -25,7 +25,7 @@ import {
   listParameters,
   type ListOptions,
 } from "./parameters.js";
-import { sessionId } from "./types.js";
+import { sessionId, SOURCES, SESSION_ID } from "./types.js";
 import {
   Store,
   type Filter,
@@ -225,6 +225,14 @@ export class SessionService {
       } else if (source === "codex") {
         const { CodexAdapter } = await import("./adapters/codex.js");
         a = new CodexAdapter();
+      } else if (source === "antigravity") {
+        const { AntigravityAdapter } = await import(
+          "./adapters/antigravity.js"
+        );
+        a = new AntigravityAdapter();
+      } else if (source === "dsh") {
+        const { DshAdapter } = await import("./adapters/dsh.js");
+        a = new DshAdapter();
       } else {
         const { ClaudeAdapter } = await import("./adapters/claude.js");
         a = new ClaudeAdapter();
@@ -260,7 +268,7 @@ export class SessionService {
         skipped = 0,
         removed = 0;
       const errors: string[] = [];
-      for (const source of opts.sources ?? ["pi", "codex", "claude"]) {
+      for (const source of opts.sources ?? SOURCES) {
         const counts = {
           created: 0,
           updated: 0,
@@ -283,13 +291,13 @@ export class SessionService {
           for await (const info of a.discover({
             root: this.cfg.roots[source],
             ids: opts.ids,
-            ...(source === "pi" && !opts.force
+            ...(["pi", "dsh"].includes(source) && !opts.force
               ? {
                   cached: new Map(
                     (
                       this.store.db
-                        .prepare("SELECT id FROM sessions WHERE source='pi'")
-                        .all() as { id: string }[]
+                        .prepare("SELECT id FROM sessions WHERE source=?")
+                        .all(source) as { id: string }[]
                     ).map(({ id }) => {
                       const info = this.store.getInfo(id)!;
                       return [info.locator, info] as const;
@@ -311,6 +319,8 @@ export class SessionService {
             }
             try {
               const t = await a.load(info);
+              if (typeof t.info.native?.readWarning === "string")
+                log(`${sessionId(t.info)}: ${t.info.native.readWarning}`);
               counts.read++;
               const exists = !!this.store.getInfo(sessionId(t.info));
               this.store.put(
@@ -344,7 +354,8 @@ export class SessionService {
             }
           }
         } catch (e) {
-          errors.push(`${source}: ${(e as Error).message}`);
+          if ((e as NodeJS.ErrnoException).code !== "SESS_SOURCE_MISSING")
+            errors.push(`${source}: ${(e as Error).message}`);
         }
         progress();
       }
@@ -408,7 +419,7 @@ export class SessionService {
         });
       return { sid: sessionId(transcript.info), loaded: true };
     }
-    if (/^(pi|codex|claude):/.test(target) && !this.store.getInfo(target)) {
+    if (SESSION_ID.test(target) && !this.store.getInfo(target)) {
       const [source, ...rest] = target.split(":");
       const nativeId = rest.join(":");
       const adapter = await this.adapter(source as Source);
@@ -496,7 +507,11 @@ export class SessionService {
         ? ["pi", "--session", info.locator]
         : info.source === "codex"
           ? ["codex", "resume", info.nativeId]
-          : ["claude", "--resume", info.nativeId];
+          : info.source === "antigravity"
+            ? ["agy", "--conversation", info.nativeId]
+            : info.source === "dsh"
+              ? ["dsh", "--profile", "tui", "--resume", info.nativeId]
+              : ["claude", "--resume", info.nativeId];
     const metadata = this.store.db
       .prepare("SELECT indexed_at FROM session_metadata WHERE session_id=?")
       .get(sid) as { indexed_at: number } | undefined;
@@ -543,7 +558,9 @@ export class SessionService {
       info: data,
       warnings: sourceError
         ? [`Source unavailable; showing indexed metadata: ${sourceError}`]
-        : undefined,
+        : typeof native.readWarning === "string"
+          ? [native.readWarning]
+          : undefined,
     };
   }
   private async refresh(sid: string): Promise<void> {
@@ -1218,6 +1235,17 @@ export class SessionService {
     };
   }
   async read(o: ReadOptions): Promise<Result> {
+    return this.sourceWarnings(await this.readResult(o));
+  }
+  private sourceWarnings(result: Result): Result {
+    const warning = result.session
+      ? this.store.getInfo(result.session)?.native?.readWarning
+      : undefined;
+    return typeof warning === "string"
+      ? { ...result, warnings: [...(result.warnings ?? []), warning] }
+      : result;
+  }
+  private async readResult(o: ReadOptions): Promise<Result> {
     o = parseParameters(readParameters, o);
     if (o.ref && o.message !== undefined)
       throw new Error("Use ref or message, not both");
@@ -1809,6 +1837,9 @@ From start: sess read ${shellQuote(sid)} --message ${m.seq} --view raw`,
     };
   }
   async grep(o: GrepOptions): Promise<Result> {
+    return this.sourceWarnings(await this.grepResult(o));
+  }
+  private async grepResult(o: GrepOptions): Promise<Result> {
     o = parseParameters(grepParameters, o);
     const not = validateExclusions(o.not ?? []);
     const sid = await this.resolveFresh(o.session, o.refresh !== false);

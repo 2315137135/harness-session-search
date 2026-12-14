@@ -1,6 +1,7 @@
 import { z } from "zod";
+import { SOURCES, SESSION_ID } from "./types.js";
 
-export const source = z.enum(["pi", "codex", "claude"]);
+export const source = z.enum(SOURCES);
 export const part = z.enum(["dialogue", "tool_calls", "tool_results"]);
 export const role = z.enum(["user", "assistant", "tool"]);
 const branches = z.enum(["active", "all"]).optional();
@@ -62,7 +63,7 @@ export const listParameters = {
   exclude: z
     .array(
       text.regex(
-        /^(?:current|(?:pi|codex|claude):[^\s]+)$/,
+        new RegExp(`^(?:current|${SESSION_ID.source.slice(1, -1)})$`),
         "Expected current or a full source:session-id",
       ),
     )

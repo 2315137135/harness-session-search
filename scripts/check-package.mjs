@@ -50,6 +50,8 @@ if (!process.argv[2]) {
     "bin/sess",
     "dist/src/cli.js",
     "dist/src/adapters/pi-sdk.js",
+    "dist/src/adapters/antigravity.js",
+    "dist/src/adapters/dsh.js",
     "dist/src/tui/worker.js",
     "dist/src/tui/config.js",
     "dist/package.json",
@@ -268,6 +270,21 @@ if (!process.argv[2]) {
     /package needle fixture/,
   );
   assert.equal((await cli("config", "embedding", "--status")).enabled, false);
+  for (const [module, adapter] of [
+    ["antigravity", "AntigravityAdapter"],
+    ["dsh", "DshAdapter"],
+  ]) {
+    const exported = await import(
+      pathToFileURL(join(pkg, `dist/src/adapters/${module}.js`))
+    );
+    const instance = new exported[adapter]();
+    assert.equal(instance.source, module);
+    await instance.close();
+    assert.deepEqual(
+      (await cli("list", "--all", "--source", module)).sessions,
+      [],
+    );
+  }
   const { TuiClient } = await import(
     pathToFileURL(join(pkg, "dist/src/tui/client.js"))
   );

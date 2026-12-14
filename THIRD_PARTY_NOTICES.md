@@ -27,3 +27,9 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## dsh session format readers
+
+The runtime uses `@deepseek-ai/dsh-session` and `@deepseek-ai/dsh-session-format-catalog` 0.2.2-rc.5 under the MIT license. Their installed packages include their license notices. Source: https://github.com/deepseek-ai/deepseek-harness
+
+The Antigravity adapter implements a local reader using Cortex protocol field numbers. It does not bundle or execute the Antigravity CLI.

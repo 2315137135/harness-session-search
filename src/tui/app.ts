@@ -1,3 +1,4 @@
+import { SOURCES as SESSION_SOURCES } from "../types.js";
 import { appendFileSync } from "node:fs";
 import spawn from "cross-spawn";
 import {
@@ -35,7 +36,7 @@ import {
   paneEdge,
 } from "./view.js";
 
-const SOURCES: (Source | undefined)[] = [undefined, "pi", "codex", "claude"];
+const SOURCES: (Source | undefined)[] = [undefined, ...SESSION_SOURCES];
 type Action =
   | "search"
   | "resume"
