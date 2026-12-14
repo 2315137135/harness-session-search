@@ -2,7 +2,7 @@
 
 ## 当前会话绑定
 
-`SESS_SESSION_ID=来源:原生ID` 优先；否则读取 Codex 的 `CODEX_THREAD_ID`，或 Pi 的 `PI_SESSION_FILE` / `PI_SESSION_ID`（文件优先）。Codex、Pi 身份变量同时存在时需显式指定；Claude 需显式绑定。只使用用户或宿主提供的身份，切换会话后同步更新。
+`SESS_SESSION_ID=来源:原生ID` 优先；否则读取 Codex 的 `CODEX_THREAD_ID`，或 Pi 的 `PI_SESSION_FILE` / `PI_SESSION_ID`（文件优先）。Codex、Pi 身份变量同时存在时需显式指定；Claude、Antigravity CLI、dsh 需显式绑定。只使用用户或宿主提供的身份，切换会话后同步更新。
 
 ```sh
 SESS_SESSION_ID='codex:<原生ID>' sess current
@@ -17,6 +17,8 @@ sess read /absolute/path/session.jsonl --tail 8
 sess index --source pi --ids '<原生ID或片段>' --no-embed
 sess stat
 ```
+
+来源名为 `pi`、`codex`、`claude`、`antigravity`、`dsh`。Antigravity CLI 默认读取 `~/.gemini/antigravity-cli`，dsh 默认读取 `~/.dsh/sessions`；自定义目录使用索引配置中的 `roots.antigravity`、`roots.dsh`。两者只读本地历史，恢复分别使用 `agy --conversation ID` 和 `dsh --profile tui --resume ID`。
 
 `sess index` 导入全部来源，`sess index --vectors` 补齐已开启的嵌入。`--no-refresh` 读取索引快照。来源缺失或工具结果不可用时报告缺口，不启动历史代理补造结果。
 

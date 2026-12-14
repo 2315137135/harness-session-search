@@ -1,6 +1,6 @@
 # harness-session-search
 
-在终端搜索、浏览和恢复本机 Pi、Codex、Claude Code 会话，也可供 Agent 找回历史上下文。
+在终端搜索、浏览和恢复本机 Pi、Codex、Claude Code、Antigravity CLI（agy）和 dsh 会话，也可供 Agent 找回历史上下文。
 
 ## 安装
 
@@ -13,6 +13,18 @@ sess
 ```
 
 `sess index` 增量导入历史；有新记录时重新运行。也可从 [GitHub Release](https://github.com/2315137135/harness-session-search/releases/latest) 下载 `.tgz`，执行 `npm install -g ./下载的文件.tgz`。
+
+支持的来源名为 `pi`、`codex`、`claude`、`antigravity`、`dsh`。`sess index` 默认导入全部来源；也可定向导入：
+
+```sh
+sess index --source antigravity,dsh --no-embed
+sess list --all --source dsh
+sess read 'antigravity:<原生ID>' --tail 8
+```
+
+Antigravity CLI 默认读取 `~/.gemini/antigravity-cli`，dsh 默认读取 `~/.dsh/sessions`，支持 dsh v0–v4 的官方格式转换。两者直接只读本地历史，读取时无需启动原生 CLI；恢复会话分别需要 `agy`、`dsh`。Antigravity 编辑器历史不在支持范围内。缺少默认数据目录时跳过该来源，格式不兼容或源文件损坏时报告错误。
+
+自定义位置可在索引目录中的 `config.json` 设置 `roots.antigravity` 和 `roots.dsh`，分别指向 Antigravity CLI 数据目录和 dsh 的 `sessions` 目录。`current` 通过 `SESS_SESSION_ID=antigravity:<原生ID>` 或 `SESS_SESSION_ID=dsh:<原生ID>` 显式绑定。
 
 Windows 下请在运行 sess 的同一终端确认 `codex --version` 可用。Windows 与 WSL 的历史目录通常各自独立；搜索无结果时，先运行 `sess index --source codex --no-embed` 检查导入错误，再用 `sess search '关键词' --all` 排除当前目录筛选的影响。
 
