@@ -37,9 +37,11 @@ function storageRoot(summaryRoot: string, value: unknown): string {
   return resolve(dirname(summaryRoot), directory);
 }
 function workspace(value: unknown): string {
+  const raw = text(value).trim();
+  if (!raw) return "";
   let values: unknown;
   try {
-    values = JSON.parse(text(value));
+    values = JSON.parse(raw);
   } catch {
     throw new Error("Invalid Antigravity workspace_uris");
   }
@@ -219,7 +221,7 @@ export class AntigravityAdapter implements Adapter {
         const payloads = fields.filter(
           (f) => f.wire === 2 && ![5, 158].includes(f.number),
         );
-        const payload =
+        let payload =
           type === 14
             ? bytes(fields, 19)
             : type === 15
@@ -229,6 +231,14 @@ export class AntigravityAdapter implements Adapter {
                 : payloads.length === 1
                   ? (payloads[0].value as Buffer)
                   : undefined;
+        // Status 5 can retain only metadata for checkpoints, system messages and tool calls.
+        if (
+          row.status === 5 &&
+          payloads.length === 0 &&
+          metadata.length > 0 &&
+          [23, 101, 132].includes(type)
+        )
+          payload = Buffer.alloc(0);
         if (!payload)
           throw new Error(
             `Unsupported Antigravity step layout at ${row.idx} (type ${type})`,

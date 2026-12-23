@@ -62,6 +62,7 @@ async function agyFixture(
   options: {
     id?: string;
     title?: string;
+    workspaceUris?: string;
     updatedAt?: string;
     appDataDir?: string;
     transcript?: boolean;
@@ -80,7 +81,7 @@ async function agyFixture(
     .run(
       id,
       options.title ?? "needle Antigravity",
-      '["file:///project"]',
+      options.workspaceUris ?? '["file:///project"]',
       options.updatedAt ?? "2026-12-08T01:00:00Z",
       "parent",
       0,
@@ -273,6 +274,40 @@ test("Antigravity reads dialogue and complete tool records without private reaso
   );
   assert.doesNotMatch(JSON.stringify(raw), /PRIVATE THOUGHT/);
   assert.deepEqual(await readFile(path), before);
+});
+
+test("Antigravity discovers sessions with and without a workspace together", async (t) => {
+  const root = await temporary(t);
+  await agyFixture(root, { id: "empty", workspaceUris: "" });
+  await agyFixture(root, { id: "project" });
+  const adapter = new AntigravityAdapter({ roots: [root] });
+  const sessions = await collect(adapter.discover());
+  assert.deepEqual(
+    sessions.map(({ nativeId, cwd }) => [nativeId, cwd]),
+    [
+      ["empty", ""],
+      ["project", "/project"],
+    ],
+  );
+});
+
+test("Antigravity preserves tool calls in metadata-only status 5 steps", async (t) => {
+  const root = await temporary(t);
+  const db = new DatabaseSync(await agyFixture(root));
+  t.after(() => db.close());
+  const insert = db.prepare("INSERT INTO steps VALUES(?,?,5,0,?)");
+  insert.run(3, 101, message(pb(1, 101), metadata(4)));
+  insert.run(4, 23, message(pb(1, 23), metadata(5)));
+  const call = message(pb(1, "call-2"), pb(2, "view_file"));
+  insert.run(5, 132, message(pb(1, 132), pb(5, pb(4, call))));
+  const adapter = new AntigravityAdapter({ roots: [root] });
+  const info = (await adapter.lookup("agy-1"))!;
+  const transcript = await adapter.load(info);
+  assert.equal(transcript.messages.length, 2);
+  assert.equal(transcript.calls?.length, 2);
+  assert.equal(transcript.calls?.[1].name, "view_file");
+  insert.run(6, 14, message(pb(1, 14), metadata(7)));
+  await assert.rejects(adapter.load(info), /Unsupported.*layout/);
 });
 
 test("Antigravity opens WAL-mode archives without creating source sidecars", async (t) => {
