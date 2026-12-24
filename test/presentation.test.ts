@@ -6,6 +6,8 @@ import {
   relevantOffset,
   queryTerms,
   resultText,
+  withoutCursor,
+  hasCursorArg,
   parseSearchQuery,
   previewText,
   searchResultBlock,
@@ -136,6 +138,23 @@ test("JSON result keeps one cursor; text renderer adds the navigation instructio
     resultText(result),
     "hit excerpt\nkeyword fallback\nContinue with same arguments; cursor=page-token",
   );
+  for (const cursor of [[], ["--cursor", "old"], ["--cursor=old"]]) {
+    const args = [
+      "--data-dir",
+      "my dir",
+      "grep",
+      "current",
+      "--not",
+      "it's $HOME",
+      ...cursor,
+      "--",
+      "--cursor|a",
+    ];
+    assert.equal(
+      resultText(result, "cli", args).split("\n").at(-1),
+      `Next page: sess --data-dir 'my dir' grep current --not 'it'"'"'s $HOME' --cursor page-token -- '--cursor|a'`,
+    );
+  }
 });
 
 test("omission accounting uses original ranges despite CRLF, stripped fences and skipped sections", () => {
@@ -204,4 +223,40 @@ test("a clipped tail has one omission marker, without a second total beneath it"
   );
   assert.equal(p.shownChars + p.omittedChars, p.originalChars);
   assert.equal(previewText(markdownPreview("unread", 0)), "[omitted 6 chars]");
+});
+
+test("withoutCursor strips only option cursors while preserving quoting and post-dash literals", () => {
+  const withPair = [
+    "--data-dir",
+    "my dir",
+    "read",
+    "pi:one",
+    "--from",
+    "10",
+    "--to",
+    "20",
+    "--cursor",
+    "c.token",
+    "--",
+    "--cursor",
+  ];
+  assert.equal(hasCursorArg(withPair), true);
+  assert.equal(
+    withoutCursor(withPair),
+    `sess --data-dir 'my dir' read pi:one --from 10 --to 20 -- --cursor`,
+  );
+  const withEquals = [
+    "grep",
+    "pi:one",
+    "a|b",
+    "--cursor=c.token",
+    "--in",
+    "tool_calls,tool_results",
+  ];
+  assert.equal(hasCursorArg(withEquals), true);
+  assert.equal(
+    withoutCursor(withEquals),
+    `sess grep pi:one 'a|b' --in 'tool_calls,tool_results'`,
+  );
+  assert.equal(hasCursorArg(["grep", "pi:one", "--", "--cursor"]), false);
 });

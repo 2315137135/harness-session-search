@@ -40,13 +40,25 @@ Windows 下请在运行 sess 的同一终端确认 `codex --version` 可用。Wi
 | ↑↓          | 预览时切换会话；正文中滚动 |
 | ←→          | 翻页                       |
 | Enter / Esc | 进入正文／返回预览         |
-| `d` / `s`   | 切换目录／来源             |
+| `d` / `s` / `a` | 切换目录／来源／具名代理 |
 | `m`         | 查看元信息                 |
 | `r` / `c`   | 恢复会话／复制恢复命令     |
 | F5          | 刷新索引快照，不导入新历史 |
 | Ctrl+C      | 退出                       |
 
 界面上的快捷键标签也可点击。背景固定为深灰色；`NO_COLOR` 关闭配色。
+
+## 具名代理
+
+配合 Pi 的 `named-agent` 扩展使用。`pi --as 阿岚` 开始具名会话，`/agent` 选择或创建名字，`/new` 继承当前名字。用 `/agent bind 阿岚` 将普通匿名旧会话整场归给阿岚。`sess` 根据 Pi 会话内的 `sess.agent` 记录建立索引。
+
+```sh
+sess agents
+sess list --agent self --exclude current --limit 3
+sess search '索引刷新' --agent 小河 --all
+```
+
+`self` 依赖宿主绑定的具名会话。其他终端可直接指定名字。`list_sessions` 和 `search_sessions` 支持相同的 `agent` 参数。按代理筛选时目录、来源和时间条件仍生效。
 
 ## 命令行
 
@@ -55,27 +67,33 @@ sess list --limit 5
 sess list --exclude current --limit 1
 sess search '关键词' --all --limit 3
 sess read --ref '<搜索结果中的 ref>' --view raw
-sess grep '<会话ID>' '关键词' -C 1
+sess grep '<会话ID>' '关键词A|关键词B' --role user -C 1
+sess grep '<会话ID>' -F 'a.b[0]' -C 1
 sess read '<会话ID>' --tail 8
 sess info '<会话ID>'
 ```
 
 无关键词时用 `list` 浏览会话，有关键词时用 `search` 找会话；`grep` 找消息、`read` 看内容、`info` 看来源与恢复命令。`sess <命令> --help` 按用途展示参数与示例。
 
-`list` 默认列当前目录，支持 `--all`、`--cwd`、`--source`、`--exclude` 和日期筛选；固定按最后更新时间倒序，日期两端均包含。`--exclude current --limit 1` 找本目录最近更新的其他会话，需要宿主绑定。默认每页 10 条，上限 50；只读已索引元数据，新会话需显式 `sess index`。`latest indexed record` 仅表示最近一条记录的导入时间，不保证全库已更新。保留参数用 cursor 翻页；期间若有并发导入，可能跳过或重复条目，需完整视图时从首页重读。
+`list` 和 `search` 首页查询前会尝试索引宿主绑定的当前会话。未绑定或刷新失败时照常查询已有索引；用 `--no-refresh` 跳过刷新（`search --in tool_calls` 等工具原文查询仍需读取源记录）。翻页不会触发当前会话的自动索引。其他会话和最后一次查询后新增的消息可用 `sess index` 补齐。
+
+`list` 默认列当前目录，支持 `--all`、`--cwd`、`--source`、`--exclude` 和日期筛选；固定按最后更新时间倒序，日期两端均包含。`--exclude current --limit 1` 找本目录最近更新的其他会话，需要宿主绑定。默认每页 10 条，上限 50。`latest indexed record` 仅表示最近一条记录的导入时间，不保证全库已更新。保留参数用 cursor 翻页；期间若有并发导入，可能跳过或重复条目，需完整视图时从首页重读。
 
 | 参数                                    | 统一含义                                                      |
 | --------------------------------------- | ------------------------------------------------------------- |
 | `-n, --limit N`                         | 一页返回多少项：search 是会话，grep 是命中窗口，read 是展示项 |
 | `--in dialogue,tool_calls,tool_results` | 选择内容，默认对话；指定后只读取或搜索选中的部分              |
-| `--message N` / `--from N --to M`       | 单条消息 / 消息范围，终点包含在内                             |
+| `--message N` / `--message N-M`         | 单条消息 / 消息范围，范围等价于 `--from N --to M`（含两端）  |
+| `--around N`                            | 读前后各 3 个消息号，`-C 0` 至 `-C 10` 可调整范围             |
 | `--cursor TOKEN`                        | 保留原参数继续下一页                                          |
 
 CLI 搜索默认只查当前目录，`--all` 查全部目录，`--cwd` 指定一个目录；后两者互斥。`--source pi,codex` 限定来源，`--before` / `--after` 限定日期。查询可用 `-排除词` 或重复的 `--not '文本'` 过滤内容，`--exclude` 排除整场会话。
 
-`--ops` 加搜工具、skill 和目录的索引摘要。`search '文本' --in tool_calls` / `--in tool_results` 按字面子串扫描已索引会话的源记录，忽略大小写，会比索引搜索慢；输出报告扫描范围与不可读来源，每场最多显示 3 个命中。已知会话时用 `grep` 查工具原文。
+`grep` 默认使用 JavaScript 正则（`-E` / `--regex`），`'a|b'` 表示二选一，`'a\|b'` 匹配字面竖线。搜索原样文本用 `-F` / `--fixed-strings`。MCP 的 `search_session` 同样默认正则，字面匹配指定 `match=literal`。
 
-`read` 默认给预览，`--view raw` 读取原文，`--view tools` 显示紧凑工具记录。全局 `--json` 返回结构化结果。按需展开：
+`search --ops` 加搜工具、skill 和目录的索引摘要。`search '文本' --in tool_calls` / `--in tool_results` 按字面子串扫描已索引会话的源记录，忽略大小写，会比索引搜索慢；输出报告扫描范围与不可读来源，每场最多显示 3 个命中。已知会话时用 `grep` 查工具原文。
+
+`read` 默认给预览，`--view raw` 读取原文，`--view tools` 显示紧凑工具记录。范围读取按编号顺序分页，`Page` 标明本页实际首尾编号，可能跳号或只展示部分正文。`Next page` 给出下一页命令。全局 `--json` 返回结构化结果，用 `nextCursor` 继续。按需展开：
 
 ```sh
 sess read '<会话ID>' --from 20 --to 25 --view tools

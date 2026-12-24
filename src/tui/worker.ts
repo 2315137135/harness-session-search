@@ -113,7 +113,7 @@ try {
       })(),
     );
   });
-  send({ type: "ready" });
+  send({ type: "ready", agents: service.store.agents().map((a) => a.name) });
 } catch (error) {
   send({ type: "fatal", error: (error as Error).message });
   port.close();
@@ -140,9 +140,11 @@ function pump() {
             .recent({
               cwd: q.scope === "all" ? undefined : q.cwd,
               sources: q.sources,
+              agent: q.agent,
             })
             .map((info) => ({
               sessionId: sessionId(info),
+              agent: info.agent,
               title: info.title,
               cwd: info.cwd,
               updatedAt: info.updatedAt,
@@ -156,7 +158,7 @@ function pump() {
           });
           return;
         }
-        const options = searchOptions(q, signal);
+        const options = { ...searchOptions(q, signal), refresh: false };
         const keyword = await service.search({ ...options, lexicalOnly: true });
         signal.throwIfAborted();
         send({

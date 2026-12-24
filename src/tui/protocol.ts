@@ -12,6 +12,7 @@ export type PreviewItem = TimelineItem & {
 };
 
 export interface SessionRow {
+  agent?: string | null;
   sessionId: string;
   title: string;
   cwd: string;
@@ -21,6 +22,7 @@ export interface SessionRow {
   request?: { messageNumber: number; text: string };
 }
 export interface Query {
+  agent?: string;
   query: string;
   cwd: string;
   scope: "cwd" | "all";
@@ -49,7 +51,7 @@ export type Request =
     }
   | { type: "close" };
 export type Response =
-  | { type: "ready" }
+  | { type: "ready"; agents: string[] }
   | { type: "closed" }
   | { type: "fatal"; error: string }
   | {

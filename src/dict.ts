@@ -448,7 +448,14 @@ function groupByDir(
     if (bucket) bucket.push(entry);
     else groups.set(key, [entry]);
   }
-  return [...groups.entries()].map(([dir, items]) => ({ dir, entries: items }));
+  const ungrouped = groups.get("");
+  groups.delete("");
+  const result = [...groups.entries()].map(([dir, items]) => ({
+    dir,
+    entries: items,
+  }));
+  if (ungrouped) result.unshift({ dir: "", entries: ungrouped });
+  return result;
 }
 
 function formatScopedEntries(
@@ -467,13 +474,10 @@ function formatScopedEntries(
     if (!dirLabel) {
       for (const entry of group.entries)
         lines.push(`- ${entry.name}: ${entry.summary}`);
-    } else if (group.entries.length === 1) {
-      const entry = group.entries[0]!;
-      lines.push(`- ${entry.name}: ${entry.summary} @${dirLabel}`);
     } else {
       lines.push(`@${dirLabel}`);
       for (const entry of group.entries)
-        lines.push(`- ${entry.name}: ${entry.summary}`);
+        lines.push(`  - ${entry.name}: ${entry.summary}`);
     }
   }
   return lines;
@@ -490,8 +494,12 @@ export function dictListText(result: Omit<DictListResult, "text">): string {
           ? "all"
           : `local=${localLabel}`;
     const lines = [`dict ${scopeTag}${queryTag} (empty)`];
-    if (result.query) lines.push("No dictionary entries match this filter.");
-    else
+    if (result.query) {
+      lines.push("No dictionary entries match this filter.");
+      lines.push(
+        'Missing or stale? After locating it, record it: sess dict set "<name>" -s "<summary>" -d "<dir>" [--global]',
+      );
+    } else
       lines.push(
         'No dictionary entries yet. Add one: sess dict set "<name>" -s "..."',
       );
@@ -511,34 +519,41 @@ export function dictListText(result: Omit<DictListResult, "text">): string {
   }
 
   const lines = [header];
+  const sections: string[][] = [];
   if (result.global.length) {
     if (result.names) {
-      lines.push(`[global] ${result.global.map((e) => e.name).join(" | ")}`);
+      sections.push([`[global] ${result.global.map((e) => e.name).join(" | ")}`]);
     } else {
-      lines.push("[global]");
-      lines.push(...formatScopedEntries(result.global));
+      sections.push(["[global]", ...formatScopedEntries(result.global)]);
     }
   }
   if (result.scope === "all") {
     for (const group of result.projects) {
       if (!group.entries.length) continue;
-      lines.push(`[local ${compactPath(group.project)}]`);
-      lines.push(
+      sections.push([
+        `[local ${compactPath(group.project)}]`,
         ...formatScopedEntries(group.entries, {
           base: group.project,
           names: result.names,
         }),
-      );
+      ]);
     }
   } else if (result.local.length) {
-    lines.push("[local]");
-    lines.push(
+    sections.push([
+      "[local]",
       ...formatScopedEntries(result.local, {
         base: result.localProject.project,
         names: result.names,
       }),
-    );
+    ]);
   }
+  for (let i = 0; i < sections.length; i++) {
+    if (i > 0) lines.push("");
+    lines.push(...sections[i]!);
+  }
+  lines.push(
+    'Maintain: if missing or stale, update before replying: sess dict set "<name>" -s "<summary>" -d "<dir>" [--global]',
+  );
   return lines.join("\n");
 }
 
@@ -705,7 +720,7 @@ export async function getDict(
           `Entry "${normalized}" not found in local (${localProject.project}); it exists in global (use --scope global).`,
         );
       throw new Error(
-        `Entry "${normalized}" not found in local (${localProject.project}); run sess dict to list entries.`,
+        `Entry "${normalized}" not found in local (${localProject.project}); run sess dict to list, or add after locating: sess dict set ${JSON.stringify(normalized)} -s "..." -d "..."`,
       );
     }
   } else if (options.scope === "global") {
@@ -717,7 +732,7 @@ export async function getDict(
           `Entry "${normalized}" not found in global; it exists in local (${localProject.project}) (use --scope local).`,
         );
       throw new Error(
-        `Entry "${normalized}" not found in global; run sess dict to list entries.`,
+        `Entry "${normalized}" not found in global; run sess dict to list, or add after locating: sess dict set ${JSON.stringify(normalized)} --global -s "..." -d "..."`,
       );
     }
   } else {
@@ -732,7 +747,7 @@ export async function getDict(
       entry = globalEntry;
     } else {
       throw new Error(
-        `Entry "${normalized}" not found in local (${localProject.project}) or global; run sess dict to list entries.`,
+        `Entry "${normalized}" not found in local (${localProject.project}) or global; run sess dict to list, or add after locating: sess dict set ${JSON.stringify(normalized)} -s "..." -d "..." [--global]`,
       );
     }
   }

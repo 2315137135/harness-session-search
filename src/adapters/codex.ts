@@ -632,6 +632,30 @@ export class CodexAdapter implements Adapter {
         resultFields.changes = item.changes;
         resultFields.status = item.status;
       }
+      const callId =
+        typeof item.id === "string" && item.id
+          ? item.id
+          : typeof item.call_id === "string" && item.call_id
+            ? item.call_id
+            : undefined;
+      const toolName =
+        typeof item.name === "string" && item.name
+          ? item.name
+          : typeof item.tool === "string" && item.tool
+            ? item.tool
+            : type || undefined;
+      const exitCode =
+        typeof resultFields.exitCode === "number"
+          ? resultFields.exitCode
+          : undefined;
+      const isError =
+        resultFields.success === false ||
+        resultFields.error !== undefined ||
+        (exitCode !== undefined && exitCode !== 0)
+          ? true
+          : resultFields.success === true || exitCode === 0
+            ? false
+            : undefined;
       if (type !== "functionCallOutput")
         raw.push({
           nativeId,
@@ -640,6 +664,8 @@ export class CodexAdapter implements Adapter {
           text: json(callFields),
           ts,
           part: "tool_calls",
+          callId,
+          toolName,
         });
       if (!outputError && Object.keys(resultFields).length)
         raw.push({
@@ -649,6 +675,10 @@ export class CodexAdapter implements Adapter {
           text: json({ id: item.id, type, ...resultFields }),
           ts,
           part: "tool_results",
+          callId,
+          toolName,
+          isError,
+          exitCode,
         });
     }
     return { messages, raw, calls };

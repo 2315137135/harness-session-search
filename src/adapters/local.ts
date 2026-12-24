@@ -94,9 +94,26 @@ export class LocalTranscript {
       text: JSON.stringify({ id, name, arguments: argumentsValue(args) }),
       ts,
       part: "tool_calls",
+      callId: id || undefined,
+      toolName: name || undefined,
     });
   }
   result(id: string, value: unknown, ts: number): void {
+    const obj = object(value);
+    const exitCode =
+      typeof obj.exitCode === "number" ? obj.exitCode : undefined;
+    const isError =
+      obj.isError === true ||
+      obj.is_error === true ||
+      obj.success === false ||
+      (exitCode !== undefined && exitCode !== 0)
+        ? true
+        : obj.isError === false ||
+            obj.is_error === false ||
+            obj.success === true ||
+            exitCode === 0
+          ? false
+          : undefined;
     this.raw.push({
       nativeId: `${id}/result`,
       seq: this.seq || 1,
@@ -104,6 +121,10 @@ export class LocalTranscript {
       text: JSON.stringify(value),
       ts,
       part: "tool_results",
+      callId: id || undefined,
+      toolName: text(obj.toolName) || text(obj.name) || undefined,
+      isError,
+      exitCode,
     });
   }
   transcript(branches = false): Transcript {

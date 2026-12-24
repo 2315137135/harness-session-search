@@ -38,7 +38,10 @@ export function tokenize(text: string): string[] {
 }
 const INDEX_VERSION = `${PROJECTION_VERSION}+${OPERATIONS_VERSION}`;
 const term = (t: string): string => `t${Buffer.from(t).toString("hex")}`;
+const AGENT_FILTER =
+  "s.id IN (SELECT session_id FROM session_agents WHERE agent=?)";
 export interface Filter {
+  agent?: string;
   kind?: "dialogue" | "operations";
   sources?: Source[];
   cwd?: string;
@@ -87,6 +90,9 @@ export class Store {
       CREATE INDEX IF NOT EXISTS sessions_source_cwd ON sessions(source,cwd);
       CREATE INDEX IF NOT EXISTS sessions_updated_id ON sessions(updated_at DESC,id DESC);
       CREATE INDEX IF NOT EXISTS sessions_cwd_updated_id ON sessions(cwd,updated_at DESC,id DESC);
+      CREATE TABLE IF NOT EXISTS session_agents(session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+        agent TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS session_agents_by_agent ON session_agents(agent,session_id);
       CREATE TABLE IF NOT EXISTS session_metadata(session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
         native TEXT NOT NULL, indexed_at REAL NOT NULL);
       CREATE TABLE IF NOT EXISTS session_relations(session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
@@ -162,18 +168,42 @@ export class Store {
   getInfo(id: string): SessionInfo | undefined {
     const r = this.db
       .prepare(
-        "SELECT s.*,r.parent_id,r.activity,n.native FROM sessions s LEFT JOIN session_relations r ON r.session_id=s.id LEFT JOIN session_metadata n ON n.session_id=s.id WHERE s.id=?",
+        "SELECT s.*,a.agent,r.parent_id,r.activity,n.native FROM sessions s LEFT JOIN session_agents a ON a.session_id=s.id LEFT JOIN session_relations r ON r.session_id=s.id LEFT JOIN session_metadata n ON n.session_id=s.id WHERE s.id=?",
       )
       .get(id);
     return r ? infoFrom(r) : undefined;
   }
+  agents() {
+    return this.db
+      .prepare(
+        `WITH ranked AS (
+        SELECT a.agent AS name,s.title,s.updated_at AS updatedAt,
+          count(*) OVER (PARTITION BY a.agent) AS sessions,
+          row_number() OVER (PARTITION BY a.agent ORDER BY s.updated_at DESC,s.id DESC) AS rank
+        FROM session_agents a JOIN sessions s ON s.id=a.session_id
+      ) SELECT name,title,updatedAt,sessions FROM ranked WHERE rank=1 ORDER BY updatedAt DESC,name`,
+      )
+      .all() as {
+      name: string;
+      title: string;
+      updatedAt: number;
+      sessions: number;
+    }[];
+  }
   recent(
-    f: Pick<Filter, "sources" | "cwd" | "before" | "after" | "exclude">,
+    f: Pick<
+      Filter,
+      "agent" | "sources" | "cwd" | "before" | "after" | "exclude"
+    >,
     limit = 60,
     position?: ListPosition,
   ): ListedSession[] {
     const where: string[] = [];
     const args: (string | number)[] = [];
+    if (f.agent !== undefined) {
+      where.push(AGENT_FILTER);
+      args.push(f.agent);
+    }
     if (f.cwd !== undefined) {
       where.push("s.cwd=?");
       args.push(f.cwd);
@@ -200,8 +230,8 @@ export class Store {
     }
     return this.db
       .prepare(
-        `SELECT s.*,r.parent_id,r.activity,r.message_count,r.text_chars,n.indexed_at
-         FROM sessions s LEFT JOIN session_relations r ON r.session_id=s.id
+        `SELECT s.*,a.agent,r.parent_id,r.activity,r.message_count,r.text_chars,n.indexed_at
+         FROM sessions s LEFT JOIN session_agents a ON a.session_id=s.id LEFT JOIN session_relations r ON r.session_id=s.id
          LEFT JOIN session_metadata n ON n.session_id=s.id
          ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
          ORDER BY s.updated_at DESC,s.id DESC LIMIT ?`,
@@ -217,10 +247,14 @@ export class Store {
       }));
   }
   *scanSessions(
-    f: Pick<Filter, "sources" | "cwd" | "exclude">,
+    f: Pick<Filter, "agent" | "sources" | "cwd" | "exclude">,
   ): Generator<SessionInfo> {
     const where: string[] = [];
     const args: string[] = [];
+    if (f.agent !== undefined) {
+      where.push(AGENT_FILTER);
+      args.push(f.agent);
+    }
     if (f.cwd !== undefined) {
       where.push("cwd=?");
       args.push(f.cwd);
@@ -235,7 +269,7 @@ export class Store {
     }
     for (const row of this.db
       .prepare(
-        `SELECT id FROM sessions ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY created_at DESC,id`,
+        `SELECT id FROM sessions s ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY created_at DESC,id`,
       )
       .all(...args))
       yield this.getInfo(row.id as string)!;
@@ -333,6 +367,7 @@ export class Store {
       r?.projection === INDEX_VERSION &&
       prior?.parentSessionId === info.parentSessionId &&
       prior?.activity === info.activity &&
+      prior?.agent === info.agent &&
       JSON.stringify(prior?.native ?? {}) === JSON.stringify(info.native ?? {})
     );
   }
@@ -370,6 +405,17 @@ export class Store {
           INDEX_VERSION,
           JSON.stringify(t.capabilities),
         );
+      if (i.agent) {
+        this.db
+          .prepare(
+            "INSERT INTO session_agents(session_id,agent) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET agent=excluded.agent",
+          )
+          .run(sid, i.agent);
+      } else if (priorInfo?.agent) {
+        this.db
+          .prepare("DELETE FROM session_agents WHERE session_id=?")
+          .run(sid);
+      }
       const dialogue = t.messages.filter((m) => m.role !== "tool");
       this.db
         .prepare(
@@ -699,10 +745,14 @@ export class Store {
   }
 }
 
-const SELECT = `SELECT g.*,s.source,s.native_id,s.title,s.cwd,s.created_at,s.updated_at,s.locator,s.stamp,r.parent_id,r.activity FROM segments g JOIN sessions s ON s.id=g.session_id LEFT JOIN session_relations r ON r.session_id=s.id`;
+const SELECT = `SELECT g.*,a.agent,s.source,s.native_id,s.title,s.cwd,s.created_at,s.updated_at,s.locator,s.stamp,r.parent_id,r.activity FROM segments g JOIN sessions s ON s.id=g.session_id LEFT JOIN session_agents a ON a.session_id=s.id LEFT JOIN session_relations r ON r.session_id=s.id`;
 export function where(f: Filter): { sql: string; params: (string | number)[] } {
   const clauses: string[] = ["g.kind=?"];
   const params: (string | number)[] = [f.kind ?? "dialogue"];
+  if (f.agent !== undefined) {
+    clauses.push(AGENT_FILTER);
+    params.push(f.agent);
+  }
   if (f.sources?.length) {
     clauses.push(`s.source IN (${f.sources.map(() => "?").join(",")})`);
     params.push(...f.sources);
@@ -734,6 +784,7 @@ function infoFrom(r: any): SessionInfo {
   return {
     source: r.source,
     nativeId: r.native_id,
+    agent: r.agent ?? undefined,
     title: r.title,
     cwd: r.cwd,
     createdAt: r.created_at,

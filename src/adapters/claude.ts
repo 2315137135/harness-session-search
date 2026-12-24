@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { operationArguments } from "../operations.js";
 import {
   listSessions,
+  getSessionInfo,
   getSessionMessages,
 } from "@anthropic-ai/claude-agent-sdk";
 import type {
@@ -26,6 +27,7 @@ const string = (value: unknown): string =>
 const json = (value: unknown): string => JSON.stringify(value) ?? "null";
 
 export interface ClaudeHistorySdk {
+  getSessionInfo?: typeof getSessionInfo;
   listSessions: typeof listSessions;
   getSessionMessages: typeof getSessionMessages;
 }
@@ -106,7 +108,11 @@ export class ClaudeAdapter implements Adapter {
   private readonly toolResults: boolean;
 
   constructor(options: ClaudeAdapterOptions = {}) {
-    this.sdk = options.sdk ?? { listSessions, getSessionMessages };
+    this.sdk = options.sdk ?? {
+      listSessions,
+      getSessionInfo,
+      getSessionMessages,
+    };
     this.pageSize = options.pageSize ?? 100;
     this.toolResults = options.toolResults ?? true;
     if (!Number.isSafeInteger(this.pageSize) || this.pageSize < 1)
@@ -309,6 +315,8 @@ export class ClaudeAdapter implements Adapter {
           text: json(call),
           ts,
           part: "tool_calls",
+          callId: string(call.id) || undefined,
+          toolName: string(call.name) || undefined,
         });
       if (this.toolResults)
         for (const [index, result] of results.entries())
@@ -319,6 +327,11 @@ export class ClaudeAdapter implements Adapter {
             text: json(result),
             ts,
             part: "tool_results",
+            callId: string(result.tool_use_id) || undefined,
+            isError:
+              typeof result.is_error === "boolean"
+                ? result.is_error
+                : undefined,
           });
     }
     // Coverage is limited to blocks returned for the SDK's selected conversation chain.
@@ -338,30 +351,41 @@ export class ClaudeAdapter implements Adapter {
     };
   }
 
-  async load(info: SessionInfo): Promise<Transcript> {
-    for await (const freshInfo of this.discover({
-      root: directory(info),
-      ids: [info.nativeId],
-    })) {
-      if (freshInfo.nativeId !== info.nativeId) continue;
-      const normalized = this.normalize(
-        freshInfo,
-        await this.entries(freshInfo),
-      );
-      return {
-        info: freshInfo,
-        messages: normalized.messages,
-        calls: normalized.calls,
-        capabilities: {
-          toolCalls: true,
-          toolResults: normalized.toolResults,
-          branches: false,
-        },
-      };
+  async lookup(
+    nativeId: string,
+    root?: string,
+  ): Promise<SessionInfo | undefined> {
+    if (this.sdk.getSessionInfo) {
+      const dir = root ? resolve(root) : undefined;
+      const session = await this.sdk.getSessionInfo(nativeId, { dir });
+      if (session?.sessionId === nativeId) return sessionInfo(session, dir);
+      return;
     }
+    for await (const candidate of this.discover({ root, ids: [nativeId] }))
+      if (candidate.nativeId === nativeId) return candidate;
+  }
+
+  async inspect(info: SessionInfo): Promise<SessionInfo> {
+    const fresh = await this.lookup(info.nativeId, directory(info));
+    if (fresh) return fresh;
     throw new Error(
       `Claude session is no longer available through the public SDK: ${info.nativeId}`,
     );
+  }
+
+  async load(info: SessionInfo): Promise<Transcript> {
+    const fresh = await this.inspect(info);
+    const normalized = this.normalize(fresh, await this.entries(fresh));
+    return {
+      info: fresh,
+      messages: normalized.messages,
+      calls: normalized.calls,
+      capabilities: {
+        toolCalls: true,
+        toolResults: normalized.toolResults,
+        branches: false,
+      },
+    };
   }
 
   async *raw(info: SessionInfo, parts: Part[]): AsyncIterable<RawMessage> {

@@ -1,12 +1,17 @@
 #!/usr/bin/env node
 import { SOURCES } from "./types.js";
-import { Command } from "commander";
+import { Command, Option } from "commander";
 import { config } from "./config.js";
 import type { SessionService, Result } from "./service.js";
 import packageInfo from "../package.json" with { type: "json" };
-import { source, part, parseParameter } from "./parameters.js";
+import {
+  source,
+  partInput,
+  expandParts,
+  parseParameter,
+} from "./parameters.js";
 
-import { resultText } from "./presentation.js";
+import { hasCursorArg, resultText, withoutCursor } from "./presentation.js";
 
 const program = new Command()
   .name("sess")
@@ -33,10 +38,20 @@ const sources = (value?: string) =>
   value === undefined
     ? undefined
     : parseParameter("source", source.array().min(1), csv(value));
-const parts = (value?: string) =>
-  value === undefined
-    ? undefined
-    : parseParameter("parts", part.array().min(1), csv(value));
+const parts = (value?: string) => {
+  if (value === undefined) return undefined;
+  const items = csv(value);
+  const parsed = partInput.array().min(1).safeParse(items);
+  if (!parsed.success) {
+    const rawHint = items.includes("raw")
+      ? " For verbatim output use --view raw (or sess read --ref <ref> --view raw)."
+      : "";
+    throw new Error(
+      `--in: expected dialogue, tool_calls, tool_results (aliases: tools, all); got ${value}.${rawHint}`,
+    );
+  }
+  return expandParts(parsed.data);
+};
 const collect = (value: string, previous: string[] = []): string[] => [
   ...previous,
   value,
@@ -49,6 +64,57 @@ const date = (s?: string): number | undefined => {
 };
 const tuiConfig = () =>
   config(program.opts().dataDir ? { dataDir: program.opts().dataDir } : {});
+function parseMessageRange(value: string): {
+  start: number;
+  end: number;
+  isRange: boolean;
+} {
+  const match = /^(\d+)(?:-(\d+))?$/.exec(value);
+  const start = Number(match?.[1]);
+  const end = Number(match?.[2] ?? start);
+  if (
+    !Number.isSafeInteger(start) ||
+    start < 1 ||
+    !Number.isSafeInteger(end) ||
+    end < start
+  )
+    throw new Error(
+      "--message expects a positive number or ascending range, e.g. --message 121 or --message 118-122",
+    );
+  return { start, end, isRange: !!match?.[2] };
+}
+function readPosition(options: {
+  message?: string;
+  around?: string;
+  from?: number;
+  to?: number;
+  context?: number;
+}) {
+  const { message, around, from, to, context } = options;
+  if (around !== undefined) {
+    const center = Number(around);
+    const radius = context ?? 3;
+    if (!/^\d+$/.test(around) || !Number.isSafeInteger(center) || center < 1)
+      throw new Error("--around expects a message number, e.g. --around 121");
+    if (!Number.isInteger(radius) || radius < 0 || radius > 10)
+      throw new Error("--around accepts -C 0 to 10 (default: 3)");
+    return {
+      from: Math.max(1, center - radius),
+      to: Math.min(Number.MAX_SAFE_INTEGER, center + radius),
+    };
+  }
+  if (message === undefined) return { from, to, context };
+  const parsed = parseMessageRange(message);
+  return parsed.isRange
+    ? { from: parsed.start, to: parsed.end, context }
+    : { message: parsed.start, context };
+}
+function grepRange(options: { message?: string; from?: number; to?: number }) {
+  if (options.message === undefined)
+    return { from: options.from, to: options.to };
+  const parsed = parseMessageRange(options.message);
+  return { from: parsed.start, to: parsed.end };
+}
 program.action(async () => {
   if (!process.stdin.isTTY || !process.stdout.isTTY || program.opts().json) {
     program.outputHelp();
@@ -76,7 +142,7 @@ async function run(
     else
       console.log(
         typeof (result as Result)?.text === "string"
-          ? resultText(result as Result, "cli")
+          ? resultText(result as Result, "cli", process.argv.slice(2))
           : JSON.stringify(result, null, 2),
       );
   } finally {
@@ -93,6 +159,7 @@ program
   )
   .option("--all", "List every project; default is current cwd")
   .option("--cwd <path>", "Exact originating directory")
+  .option("--agent <name>", "Named agent or self (bound current session)")
   .option(
     "--source <sources>",
     `Sources: ${SOURCES.join(",")} (comma-separated)`,
@@ -100,6 +167,7 @@ program
   .option("--after <date>", "Updated at or after this date (inclusive)")
   .option("--before <date>", "Updated at or before this date (inclusive)")
   .option("--exclude <ids>", "Comma-separated full session IDs or current")
+  .option("--no-refresh", "Skip automatic current session indexing")
   .option("-n, --limit <n>", "Sessions per page (1-50, default: 10)", Number)
   .option("--cursor <cursor>", "Continue a page with the same arguments")
   .addHelpText(
@@ -109,14 +177,16 @@ Examples:
   sess list --all --source codex -n 5
   sess list --exclude current -n 1
 
-Indexed metadata only; run sess index for newer histories.
+The first page tries to refresh the bound current session. Run sess index for other histories.
 Paging is stable while the index is unchanged; restart after concurrent imports.
 `,
   )
   .action(async (o) =>
     run((s) =>
       s.list({
+        refresh: o.refresh,
         scope: o.all ? "all" : "cwd",
+        agent: o.agent,
         cwd: o.cwd,
         sources: sources(o.source),
         after: date(o.after),
@@ -131,7 +201,14 @@ program
   .command("search")
   .helpGroup("Search & read:")
   .description("Find sessions by terms, meaning or tool payloads")
+  .showHelpAfterError(
+    "For one session use: sess grep current 'pattern'. For all projects use: sess search 'terms' --all",
+  )
   .argument("<query>")
+  .option(
+    "--no-refresh",
+    "Skip index refresh; tool payloads still read source records",
+  )
   .option("--all", "Search every project; default is current cwd")
   .option(
     "--ops",
@@ -139,9 +216,10 @@ program
   )
   .option(
     "--in <parts>",
-    "Literal source payload scan: tool_calls,tool_results (indexed sessions only; may be slower)",
+    "Literal source payload scan: tool_calls,tool_results (aliases: tools, all; indexed sessions only; may be slower)",
   )
   .option("--cwd <path>", "Exact originating directory")
+  .option("--agent <name>", "Named agent or self (bound current session)")
   .option(
     "--source <sources>",
     `Sources: ${SOURCES.join(",")} (comma-separated)`,
@@ -151,7 +229,7 @@ program
   .option("--branches <scope>", "active or all (default: active)")
   .option("--before <date>", "At or before this date (e.g. 2026-12-01)")
   .option("--after <date>", "At or after this date (e.g. 2026-12-01)")
-  .option("--exclude <ids>", "Comma-separated full session IDs")
+  .option("--exclude <ids>", "Comma-separated full session IDs or current")
   .option(
     "--not <text>",
     "Exclude segments containing literal text (case-insensitive; repeatable)",
@@ -162,10 +240,12 @@ program
   .action(async (query, o) =>
     run((s) =>
       s.search({
+        refresh: o.refresh,
         query,
         ops: o.ops,
         in: parts(o.in),
         scope: o.all ? "all" : "cwd",
+        agent: o.agent,
         cwd: o.cwd,
         sources: sources(o.source),
         limit: o.limit,
@@ -173,7 +253,7 @@ program
         branches: o.branches,
         before: date(o.before),
         after: date(o.after),
-        exclude: o.exclude?.split(","),
+        exclude: o.exclude === undefined ? undefined : csv(o.exclude),
         not: o.not,
         lexicalOnly: o.lexicalOnly,
         exact: o.exact,
@@ -185,28 +265,44 @@ program
   .helpGroup("Search & read:")
   .description("Read a timeline, message or ref (default: current)")
   .argument("[session]", "Session ID, current, or absolute Pi JSONL path")
-  .optionsGroup("Position (ref, message, tail, or from/to):")
+  .showHelpAfterError(
+    "List sessions: sess list. Browse messages: sess read current --tail 8",
+  )
+  .optionsGroup("Position (ref, message, around, tail, or from/to):")
   .option(
     "--tail <n>",
     "Last N text messages, skipping tools and injected context (1-100)",
     Number,
   )
   .option("--ref <ref>", "Read a ref returned by search, grep or read")
-  .option("--message <n>", "Read one message by its #N (1-based)", Number)
+  .addOption(
+    new Option(
+      "--message <n>",
+      "One message or inclusive range (121 or 118-122)",
+    ).conflicts(["from", "to", "ref", "tail"]),
+  )
+  .addOption(
+    new Option(
+      "--around <n>",
+      "Read #N and nearby message numbers (default: ±3)",
+    ).conflicts(["message", "from", "to", "ref", "tail"]),
+  )
   .option("--from <n>", "Start at message #N, inclusive", Number)
   .option("--to <n>", "Stop at message #N, inclusive", Number)
   .optionsGroup("View & content:")
-  .option(
-    "--view <mode>",
-    "preview, raw (verbatim), tools (compact calls); default: preview",
+  .addOption(
+    new Option(
+      "--view <mode>",
+      "preview (default), raw (verbatim), tools (compact calls)",
+    ).choices(["preview", "raw", "tools"]),
   )
   .option(
     "--in <parts>",
-    "Select dialogue,tool_calls,tool_results; default: dialogue (tools view: tool_calls)",
+    "Select dialogue,tool_calls,tool_results (aliases: tools, all); default: dialogue (tools view: tool_calls)",
   )
   .option(
     "-C, --context <n>",
-    "Calls before/after a tool-call ref with --view tools (0-10, default: 3)",
+    "Message numbers with --around, or calls around a tool ref with --view tools (0-10, default: 3)",
     Number,
   )
   .optionsGroup("Pagination & budget:")
@@ -222,6 +318,16 @@ program
   )
   .option("--cursor <cursor>", "Continue a page with the same arguments")
   .optionsGroup("Timeline filters & source:")
+  .option(
+    "--last <n>",
+    "Last N tool records/pairs within the selected range (1-100; tool reads only)",
+    Number,
+  )
+  .option(
+    "--tool <names>",
+    "Filter tool reads by tool name (comma-separated, case-insensitive)",
+  )
+  .option("--errors-only", "Only include failed tool results/pairs")
   .option("--role <role>", "Filter by role: user,assistant,tool")
   .option("--text-only", "Skip tool-only messages and injected context")
   .option("--no-merge-tools", "Show each tool-only message separately")
@@ -232,9 +338,13 @@ program
     `
 Examples:
   sess read --tail 8
+  sess read current --message 118-122 --role user
+  sess read current --around 121 -C 2
   sess read <session> --from 20 --to 25
   sess read --ref <ref> --view raw
   sess read <session> --from 20 --to 25 --view tools
+  sess read <session> --from 20 --to 50 --view tools --in tools --last 6
+  sess read <session> --from 20 --to 50 --view tools --in tools --tool bash --errors-only
   sess read --ref <tool-ref> --view tools -C 3
 `,
   )
@@ -244,13 +354,13 @@ Examples:
         session,
         ref: o.ref,
         view: o.view,
-        message: o.message,
+        ...readPosition(o),
         limit: o.limit,
         in: parts(o.in),
         tail: o.tail,
-        from: o.from,
-        to: o.to,
-        context: o.context,
+        last: o.last,
+        tool: o.tool === undefined ? undefined : csv(o.tool),
+        errorsOnly: o.errorsOnly,
         textOnly: o.textOnly,
         role: o.role,
         mergeTools: o.mergeTools,
@@ -264,10 +374,29 @@ Examples:
 program
   .command("grep")
   .helpGroup("Search & read:")
-  .description("Find text or a regular expression inside one session")
+  .description(
+    "Search one session by JavaScript regular expression (default) or fixed string",
+  )
+  .showHelpAfterError(
+    "Search tool payloads with --in all (or --in dialogue,tool_calls,tool_results); inspect a hit verbatim with: sess read --ref <ref> --view raw",
+  )
   .argument("<session>")
   .argument("<pattern>")
-  .option("--regex", "Regular expression (2-second per-message CPU limit)")
+  .option(
+    "-E, --regex",
+    "JavaScript regex (default; 2-second per-message CPU limit)",
+  )
+  .addOption(
+    new Option("-F, --fixed-strings", "Match literal text").conflicts("regex"),
+  )
+  .addOption(
+    new Option(
+      "--message <n>",
+      "Restrict search to one message or inclusive range (121 or 118-122)",
+    ).conflicts(["from", "to"]),
+  )
+  .option("--from <n>", "Start searching at message #N, inclusive", Number)
+  .option("--to <n>", "Stop searching at message #N, inclusive", Number)
   .option("--role <role>", "Filter message role: user,assistant,tool")
   .option(
     "--not <text>",
@@ -275,7 +404,11 @@ program
     collect,
   )
   .option("-i, --ignore-case", "Match without case distinctions")
-  .option("--in <parts>", "dialogue,tool_calls,tool_results")
+  .option(
+    "--in <parts>",
+    "dialogue,tool_calls,tool_results (aliases: tools, all; tool parts scan source records and may be slower)",
+  )
+  .addOption(new Option("--view <mode>").hideHelp())
   .option(
     "-C, --context <n>",
     "Lines before/after each match (0-10, default: 1)",
@@ -294,14 +427,31 @@ program
   )
   .option("--branches <scope>", "active or all (default: active)")
   .option("--no-refresh", "Search indexed snapshot without contacting source")
-  .action(async (session, pattern, o) =>
-    run((s) =>
+  .addHelpText(
+    "after",
+    String.raw`
+Examples:
+  sess grep current '小地图|位置' --role user
+  sess grep current 'error|timeout' -i --in tool_results -C 2
+  sess grep current 'opIndex' --from 118 --to 153 --in tools
+  sess grep current -F 'a.b[0]'
+
+Use 'a|b' for OR; 'a\|b' matches a literal pipe, like -F 'a|b'.
+`,
+  )
+  .action(async (session, pattern, o) => {
+    if (o.view !== undefined)
+      throw new Error(
+        `grep does not accept --view ${o.view} (it searches lines, not view modes). To search tool payloads too, use --in all (or --in dialogue,tool_calls,tool_results); to inspect a hit verbatim, run: sess read --ref <ref> --view raw`,
+      );
+    return run((s) =>
       s.grep({
         session,
         pattern,
+        ...grepRange(o),
         role: o.role,
         not: o.not,
-        match: o.regex ? "regex" : "literal",
+        match: o.fixedStrings ? "literal" : "regex",
         ignoreCase: o.ignoreCase,
         in: parts(o.in),
         context: o.context,
@@ -311,8 +461,8 @@ program
         branches: o.branches,
         refresh: o.refresh,
       }),
-    ),
-  );
+    );
+  });
 program
   .command("info")
   .helpGroup("Search & read:")
@@ -324,6 +474,11 @@ program
   )
   .option("--no-refresh", "Use indexed metadata without loading source history")
   .action(async (session, o) => run((s) => s.info(session, o.refresh)));
+program
+  .command("agents")
+  .helpGroup("Search & read:")
+  .description("List named agents by last activity across indexed sessions")
+  .action(async () => run(async (s) => s.agents()));
 program
   .command("current")
   .helpGroup("Search & read:")
@@ -380,7 +535,10 @@ dict
   .description("List dictionary entries (default: global + current git local)")
   .option("--all", "List global and every local project dictionary")
   .option("--scope <scope>", "Restrict list to local, global, or all")
-  .option("--cwd <path>", "Directory used to resolve the shared git local scope")
+  .option(
+    "--cwd <path>",
+    "Directory used to resolve the shared git local scope",
+  )
   .option("-q, --query <text>", "Filter entries by keyword substring")
   .option("--names", "List grouped term names only (ultra-compact)")
   .action(runDictList);
@@ -389,7 +547,10 @@ dict
   .description("Show one dictionary card (checks local then global)")
   .argument("<name>", "Term name")
   .option("--scope <scope>", "Restrict lookup to local or global")
-  .option("--cwd <path>", "Directory used to resolve the shared git local scope")
+  .option(
+    "--cwd <path>",
+    "Directory used to resolve the shared git local scope",
+  )
   .action(async (name, o) => {
     if (o.scope && !["local", "global"].includes(o.scope))
       throw new Error("scope must be local or global");
@@ -407,9 +568,15 @@ dict
     "Create or partially update a dictionary entry (default scope: local)",
   )
   .argument("<name>", "Term name (max 80 chars)")
-  .option("--local", "Store in current git repository local dictionary (default)")
+  .option(
+    "--local",
+    "Store in current git repository local dictionary (default)",
+  )
   .option("--global", "Store in global dictionary")
-  .option("--cwd <path>", "Directory used to resolve the shared git local scope")
+  .option(
+    "--cwd <path>",
+    "Directory used to resolve the shared git local scope",
+  )
   .option("-s, --summary <text>", "One-line directory summary (max 120 chars)")
   .option(
     "-b, --body <text>",
@@ -461,9 +628,15 @@ dict
   .command("rm")
   .description("Remove a dictionary entry (default scope: local)")
   .argument("<name>", "Term name")
-  .option("--local", "Remove from current git repository local dictionary (default)")
+  .option(
+    "--local",
+    "Remove from current git repository local dictionary (default)",
+  )
   .option("--global", "Remove from global dictionary")
-  .option("--cwd <path>", "Directory used to resolve the shared git local scope")
+  .option(
+    "--cwd <path>",
+    "Directory used to resolve the shared git local scope",
+  )
   .action(async (name, o) => {
     const { removeDict } = await import("./dict.js");
     const result = await removeDict(tuiConfig().dataDir, {
@@ -620,6 +793,15 @@ program
     );
   });
 program.parseAsync().catch((e) => {
-  console.error((e as Error).message);
+  const err = e as Error & { code?: string };
+  console.error(err.message);
+  const argv = process.argv.slice(2);
+  if (
+    hasCursorArg(argv) &&
+    (err.code === "SESS_CURSOR_MISMATCH" ||
+      err.message.startsWith("Cursor not found in this index"))
+  ) {
+    console.error(`Restart without cursor: ${withoutCursor(argv)}`);
+  }
   process.exitCode = 1;
 });

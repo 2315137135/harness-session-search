@@ -313,6 +313,50 @@ export function searchResultBlock(
   return `<result ${attrs}>\n${escape(body)}\n</result>`;
 }
 
+export function shellQuote(value: string): string {
+  return /^[a-zA-Z0-9_./:@=-]+$/.test(value)
+    ? value
+    : "'" + value.replace(/'/g, "'\"'\"'") + "'";
+}
+
+function stripCursorArgs(args: string[]): {
+  beforeDash: string[];
+  afterDash: string[];
+  hadCursor: boolean;
+} {
+  const beforeDash: string[] = [];
+  let hadCursor = false;
+  let index = 0;
+  for (; index < args.length && args[index] !== "--"; index++) {
+    const arg = args[index]!;
+    if (arg === "--cursor") {
+      hadCursor = true;
+      index++;
+    } else if (arg.startsWith("--cursor=")) {
+      hadCursor = true;
+    } else {
+      beforeDash.push(arg);
+    }
+  }
+  return { beforeDash, afterDash: args.slice(index), hadCursor };
+}
+
+export function hasCursorArg(args: string[]): boolean {
+  return stripCursorArgs(args).hadCursor;
+}
+
+export function withoutCursor(args: string[]): string {
+  const { beforeDash, afterDash } = stripCursorArgs(args);
+  return ["sess", ...beforeDash, ...afterDash].map(shellQuote).join(" ");
+}
+
+function nextPage(args: string[], cursor: string): string {
+  const { beforeDash, afterDash } = stripCursorArgs(args);
+  return ["sess", ...beforeDash, "--cursor", cursor, ...afterDash]
+    .map(shellQuote)
+    .join(" ");
+}
+
 export function resultText(
   result: {
     text: string;
@@ -320,13 +364,14 @@ export function resultText(
     warnings?: string[];
   },
   format: "cli" | "mcp" = "mcp",
+  args: string[] = [],
 ): string {
   return [
     result.text,
     ...(result.warnings ?? []),
     result.nextCursor
       ? format === "cli"
-        ? `Next page: repeat with the same arguments and --cursor ${result.nextCursor}`
+        ? `Next page: ${nextPage(args, result.nextCursor)}`
         : `Continue with same arguments; cursor=${result.nextCursor}`
       : "",
   ]

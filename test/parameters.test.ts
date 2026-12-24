@@ -42,6 +42,10 @@ test("retrieval rejects invalid and ignored parameters before contacting a sourc
     [{ context: 1 }, /context requires/],
     [{ view: "tools", tail: 1 }, /Tool reads/],
     [{ in: ["tool_calls"], textOnly: true }, /Tool reads/],
+    [{ last: 2 }, /last applies to tool reads/],
+    [{ view: "tools", ref: "r.unused", last: 2 }, /last uses|Reference/],
+    [{ tool: ["bash"] }, /tool\/errorsOnly apply to tool reads/],
+    [{ errorsOnly: true }, /tool\/errorsOnly apply to tool reads/],
   ];
   for (const [options, error] of reads)
     await assert.rejects(
@@ -66,11 +70,13 @@ test("retrieval rejects invalid and ignored parameters before contacting a sourc
     { limit: 101 },
     { context: 11 },
     { match: "unknown" as any },
+    { from: 0 },
+    { from: 5, to: 2 },
   ];
   for (const options of greps)
     await assert.rejects(
       service.grep({ session: "pi:absent", pattern: "needle", ...options }),
-      /in|limit|context|match/,
+      /in|limit|context|match|from|to/,
     );
   assert.equal(sourceReads, 0);
 });

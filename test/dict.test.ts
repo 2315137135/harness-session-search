@@ -353,8 +353,8 @@ test("CLI runs dict workflows, installs sess-dict skill and drops legacy note co
   const listed = await cli(["dict", "--cwd", dir]);
   assert.equal(listed.global.length, 1);
   assert.equal(listed.local.length, 1);
-  assert.match(listed.text, /\[global\]/);
-  assert.match(listed.text, /流体解算/);
+  assert.match(listed.text, /\[global\]\n- 联通项目: 双臂手机盒装配与DFM规则\n\n\[local\]\n@\/repo\/wt\/chengdu\n  - 流体解算:/);
+  assert.match(listed.text, /Maintain:.*sess dict set/);
 
   const filtered = await cli(["dict", "list", "--all", "-q", "particle_replay"]);
   assert.equal(filtered.entries.length, 1);
@@ -376,13 +376,26 @@ test("CLI runs dict workflows, installs sess-dict skill and drops legacy note co
     "-d",
     "/repo/wt/chengdu",
   ]);
+  await cli([
+    "dict",
+    "set",
+    "纯黑话",
+    "--cwd",
+    dir,
+    "-s",
+    "没有绑定目录的术语",
+  ]);
   const grouped = await cli(["dict", "--cwd", dir]);
   // Shared dir is rendered once as a group header rather than repeated per entry.
   assert.equal(
     (grouped.text.match(/\/repo\/wt\/chengdu/g) ?? []).length,
     1,
   );
-  assert.match(grouped.text, /@\/repo\/wt\/chengdu\n/);
+  // Dir-less entries appear flush-left before any @dir group, and grouped items indent by 2 spaces.
+  assert.match(
+    grouped.text,
+    /\[local\]\n- 纯黑话: 没有绑定目录的术语\n@\/repo\/wt\/chengdu\n  - /,
+  );
 
   const namesOnly = await cli(["dict", "--cwd", dir, "--names"]);
   assert.equal(namesOnly.names, true);
@@ -390,7 +403,10 @@ test("CLI runs dict workflows, installs sess-dict skill and drops legacy note co
   assert.match(namesOnly.text, /@\/repo\/wt\/chengdu: .*\|/);
   assert.doesNotMatch(namesOnly.text, /离线流体时序场/);
   // JSON still keeps full structured fields even in --names mode.
-  assert.equal(namesOnly.local[0].dir, "/repo/wt/chengdu");
+  assert.equal(
+    namesOnly.local.find((e: { name: string }) => e.name === "流体解算")?.dir,
+    "/repo/wt/chengdu",
+  );
 
   await assert.rejects(
     cli(["dict", "set", "流体解算", "--cwd", dir, "-b", "x".repeat(301)]),

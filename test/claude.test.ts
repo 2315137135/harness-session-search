@@ -144,6 +144,18 @@ function fixture(records = events): {
   return { sdk, calls, metadata };
 }
 
+test("Claude refresh uses exact metadata lookup without listing histories", async () => {
+  const { sdk, calls, metadata } = fixture();
+  sdk.getSessionInfo = async (id) =>
+    id === metadata.sessionId ? metadata : undefined;
+  const adapter = new ClaudeAdapter({ sdk });
+  assert.equal(await adapter.lookup("missing"), undefined);
+  const inspected = await adapter.inspect(info);
+  assert.equal(calls.length, 0);
+  assert.equal((await adapter.load(info)).info.stamp, inspected.stamp);
+  assert.ok(calls.every((call) => call.method === "getSessionMessages"));
+});
+
 test("Claude preserves text/channels, deduplicates API representations, and retains repeated distinct messages", async () => {
   const { sdk, calls } = fixture();
   const adapter = new ClaudeAdapter({ sdk, pageSize: 2 });

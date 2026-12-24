@@ -12,6 +12,7 @@ import type {
   SessionInfo,
   Transcript,
 } from "../types.js";
+import { agentName } from "../types.js";
 import { hash } from "../util.js";
 import { operationArguments } from "../operations.js";
 
@@ -235,6 +236,7 @@ async function readSession(path: string): Promise<ReadSession> {
   const legacy = Number(header.version ?? 1) < 2;
   const parsed: RecordValue[] = [];
   const stableIds: unknown[] = [];
+  let agent: string | undefined;
   for await (const entry of readEntries(path)) {
     // Legacy references depend on the original payload, before tools and thinking are pruned.
     stableIds.push(
@@ -242,7 +244,17 @@ async function readSession(path: string): Promise<ReadSession> {
         ? `legacy-${hash(`${nativeId}:${parsed.length}:${JSON.stringify(entry)}`).slice(0, 32)}`
         : entry.id,
     );
-    parsed.push(compactEntry(entry));
+    const compact = compactEntry(entry);
+    if (entry.type === "custom" && entry.customType === "sess.agent") {
+      // Preserve tree links, but assigning an old session is not new dialogue.
+      delete compact.timestamp;
+      const data = record(entry.data);
+      if (data?.v === 1 && data.sessionId === nativeId) {
+        const name = agentName(data.name);
+        if (name || data.name === null) agent = name;
+      }
+    }
+    parsed.push(compact);
   }
 
   // SDK v1 migration assigns random IDs; remap the entire tree and compaction links in memory.
@@ -287,6 +299,7 @@ async function readSession(path: string): Promise<ReadSession> {
     info: {
       source: "pi",
       nativeId,
+      agent,
       title: title(entries, basename(path, ".jsonl")),
       cwd: typeof header.cwd === "string" ? header.cwd : "",
       createdAt: time(header.timestamp) || stats.birthtimeMs,
@@ -533,9 +546,22 @@ export class PiAdapter implements Adapter {
             ts,
             part: "tool_calls",
             text: JSON.stringify(call),
+            callId:
+              typeof call.id === "string" && call.id ? call.id : undefined,
+            toolName:
+              typeof call.name === "string" && call.name
+                ? call.name
+                : undefined,
           };
         }
       if (role === "tool" && selected.has("tool_results")) {
+        const details = record(message.details);
+        const exitCode =
+          typeof message.exitCode === "number"
+            ? message.exitCode
+            : typeof details?.exitCode === "number"
+              ? details.exitCode
+              : undefined;
         yield {
           nativeId,
           seq,
@@ -543,6 +569,17 @@ export class PiAdapter implements Adapter {
           ts,
           part: "tool_results",
           text: toolResult(message.content),
+          callId:
+            typeof message.toolCallId === "string" && message.toolCallId
+              ? message.toolCallId
+              : undefined,
+          toolName:
+            typeof message.toolName === "string" && message.toolName
+              ? message.toolName
+              : undefined,
+          isError:
+            typeof message.isError === "boolean" ? message.isError : undefined,
+          exitCode,
         };
       }
     }

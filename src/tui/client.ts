@@ -14,6 +14,7 @@ export class TuiClient {
   private ended = false;
   private closeTask?: Promise<void>;
   private ready: Promise<void>;
+  onAgents?: (agents: string[]) => void;
   onSearch?: (response: Extract<Response, { type: "search" }>) => void;
   onError?: (error: string, id?: number) => void;
   constructor(
@@ -34,6 +35,7 @@ export class TuiClient {
     this.ready = new Promise((resolve, reject) => {
       this.worker.on("message", (response: Response) => {
         if (response.type === "ready") {
+          this.onAgents?.(response.agents);
           resolve();
           return;
         }

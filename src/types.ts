@@ -4,7 +4,15 @@ export const SESSION_ID = new RegExp(`^(?:${SOURCES.join("|")}):[^\\s]+$`);
 export type Role = "user" | "assistant" | "tool";
 export type Part = "dialogue" | "tool_calls" | "tool_results";
 
+export function agentName(value: unknown): string | undefined {
+  if (typeof value !== "string") return;
+  const name = value.trim().normalize("NFC");
+  if (["self", "bind", "匿名"].includes(name)) return;
+  if (/^[\p{L}\p{N}_-]{1,32}$/u.test(name)) return name;
+}
+
 export interface SessionInfo {
+  agent?: string;
   source: Source;
   nativeId: string;
   title: string;
@@ -73,6 +81,10 @@ export interface RawMessage {
   text: string;
   part: Part;
   ts: number;
+  callId?: string;
+  toolName?: string;
+  isError?: boolean;
+  exitCode?: number;
 }
 
 export interface DiscoverOptions {

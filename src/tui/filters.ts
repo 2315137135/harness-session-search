@@ -19,6 +19,7 @@ const sourceOptions = ["all", ...SOURCES];
 
 export class FilterBar implements Component {
   compact = false;
+  agents: string[] = [];
   private hits: {
     x: number;
     y: number;
@@ -33,9 +34,11 @@ export class FilterBar implements Component {
   ) {}
   invalidate() {}
   cycle(group: number) {
+    if (group === 2 && !this.agents.length) return;
     this.change(
       group,
-      (this.values()[group] + 1) % [2, sourceOptions.length][group],
+      (this.values()[group] + 1) %
+        [2, sourceOptions.length, this.agents.length + 1][group],
     );
   }
   height(width: number) {
@@ -44,6 +47,7 @@ export class FilterBar implements Component {
   render(width: number): string[] {
     this.hits = [];
     const values = this.values();
+    const selectedAgent = this.agents[values[2] - 1] ?? "全部";
     const group = (index: number, size: number, x: number, y: number) => {
       const key = index ? "s" : "d";
       const label = index ? "来源" : "目录";
@@ -85,8 +89,20 @@ export class FilterBar implements Component {
         text += token + " ";
       }
       if (this.compact) return [fit(`${title} ${text}`, size)];
+      let heading = title;
+      if (index === 1 && this.agents.length && size >= 21) {
+        const button = shortcut("a", "代理") + " " + selectedAgent;
+        const start = x + 2 + visibleWidth(title) + 2;
+        heading += "  " + truncateToWidth(button, size - (start - x) - 2, "…");
+        this.hits.push({
+          x: start,
+          y,
+          end: x + 2 + visibleWidth(heading),
+          group: 2,
+        });
+      }
       return [
-        paneEdge(size, title),
+        paneEdge(size, heading),
         ink.border("│") + fit(text, Math.max(0, size - 2)) + ink.border("│"),
         paneEdge(size, "", true),
       ];
@@ -96,7 +112,9 @@ export class FilterBar implements Component {
       for (const [index, label, key] of [
         [0, values[0] ? "当前" : "全部", "d"],
         [1, sourceOptions[values[1]], "s"],
+        [2, selectedAgent, "a"],
       ] as const) {
+        if (index === 2 && !this.agents.length) continue;
         const token = `${filterValue(label)} ${shortcut(key, "")} `;
         this.hits.push({
           x: visibleWidth(text),

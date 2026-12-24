@@ -510,6 +510,7 @@ test("long message previews expose section refs while raw reading stays exact", 
   assert.equal(preview.nextCursor, undefined);
   const refs = [...preview.text.matchAll(/^ref=(.+)$/gm)].map((m) => m[1]!);
   assert.equal(refs.length, 3);
+  assert.ok(preview.text.includes(`sess read --ref ${refs[0]} --view raw`));
   const originalPage = await s.read({
     ref: refs[1],
     view: "raw",
@@ -857,6 +858,16 @@ test("structured previews count omitted original characters and refs read the or
     body.length,
   );
   assert.match(hit.excerpt, /omitted \d+ chars/);
+  assert.ok(result.text.includes(`sess read --ref ${hit.ref} --view raw`));
+  const grep = await s.grep({
+    session: "pi:omissions",
+    pattern: "intro|missing",
+    maxChars: 80,
+    refresh: false,
+  });
+  assert.ok(
+    grep.text.includes(`sess read --ref ${grep.matches![0]!.ref} --view raw`),
+  );
   assert.match(result.text, />\n#1 assistant · 命中 · ref="r\.[\w-]+"\n/);
   const raw = await s.read({
     ref: hit.ref,

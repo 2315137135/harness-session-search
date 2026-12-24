@@ -1,17 +1,31 @@
 import { z } from "zod";
-import { SOURCES, SESSION_ID } from "./types.js";
+import { agentName, SOURCES, SESSION_ID, type Part } from "./types.js";
 
 export const source = z.enum(SOURCES);
 export const part = z.enum(["dialogue", "tool_calls", "tool_results"]);
+export const partInput = z.enum([
+  "dialogue",
+  "tool_calls",
+  "tool_results",
+  "tools",
+  "all",
+]);
+export function expandParts(values: z.output<typeof partInput>[]): Part[] {
+  const expanded: Part[] = [];
+  for (const value of values) {
+    if (value === "all")
+      expanded.push("dialogue", "tool_calls", "tool_results");
+    else if (value === "tools") expanded.push("tool_calls", "tool_results");
+    else expanded.push(value);
+  }
+  return [...new Set(expanded)];
+}
 export const role = z.enum(["user", "assistant", "tool"]);
 const branches = z.enum(["active", "all"]).optional();
 const positive = (max = Number.MAX_SAFE_INTEGER) =>
   z.number().int().min(1).max(max);
 const text = z.string().refine((value) => !!value.trim(), "Must not be blank");
-const parts = z
-  .array(part)
-  .min(1)
-  .transform((values) => [...new Set(values)]);
+const parts = z.array(partInput).min(1).transform(expandParts);
 const not = z.array(text.max(2000)).max(100).optional();
 const cursor = text.optional();
 const context = z.number().int().min(0).max(10).optional();
@@ -24,11 +38,24 @@ const timestamp = z
   .refine(Number.isFinite, "Expected a date or epoch milliseconds")
   .optional();
 export const searchParameters = {
+  agent: text
+    .refine(
+      (value) => value.trim() === "self" || !!agentName(value),
+      "Expected a named agent (1-32 letters, numbers, underscores or hyphens) or self",
+    )
+    .describe("Filter by agent name or self (requires a named current session)")
+    .optional(),
+  refresh: z
+    .boolean()
+    .describe(
+      "Try to index the bound current session on the first page (default true)",
+    )
+    .optional(),
   query: text.max(4000),
   ops: z.boolean().optional(),
   in: parts
     .describe(
-      "Content to search; dialogue uses the index, tool parts scan source records",
+      "Content to search (dialogue, tool_calls, tool_results, or aliases tools/all); dialogue uses the index, tool parts scan source records",
     )
     .optional(),
   scope: z.enum(["cwd", "all"]).optional(),
@@ -48,13 +75,15 @@ export const searchParameters = {
   ),
   exclude: z
     .array(text)
-    .describe("Full source:session IDs to exclude")
+    .describe("Full source:session IDs or current to exclude")
     .optional(),
   lexicalOnly: z.boolean().describe("Use keyword search only").optional(),
   exact: z.boolean().describe("Bypass the approximate vector index").optional(),
 };
 
 export const listParameters = {
+  refresh: searchParameters.refresh,
+  agent: searchParameters.agent,
   scope: searchParameters.scope,
   cwd: searchParameters.cwd,
   sources: searchParameters.sources,
@@ -93,13 +122,30 @@ export const readParameters = {
     .optional(),
   in: parts
     .describe(
-      "Content to read; defaults to dialogue, or tool_calls with view=tools",
+      "Content to read (dialogue, tool_calls, tool_results, or aliases tools/all); defaults to dialogue, or tool_calls with view=tools",
     )
     .optional(),
   from: positive().describe("First message number, inclusive").optional(),
   to: positive().describe("Last message number, inclusive").optional(),
   tail: positive(100)
     .describe("Last N text messages; replaces limit; skips injected context")
+    .optional(),
+  last: positive(100)
+    .describe(
+      "Last N tool records or call/result pairs within the selected range (tool reads only)",
+    )
+    .optional(),
+  tool: z
+    .array(text)
+    .min(1)
+    .transform((values) => [
+      ...new Set(values.map((value) => value.trim().toLowerCase())),
+    ])
+    .describe("Filter tool reads by tool name (case-insensitive)")
+    .optional(),
+  errorsOnly: z
+    .boolean()
+    .describe("Only include failed tool results or pairs (tool reads only)")
     .optional(),
   role: role.optional(),
   textOnly: z.boolean().optional(),
@@ -124,11 +170,17 @@ export const readParameters = {
 export const grepParameters = {
   session: text,
   pattern: z.string().min(1).max(2000),
+  from: positive().describe("First message number, inclusive").optional(),
+  to: positive().describe("Last message number, inclusive").optional(),
   role: role.optional(),
   not,
   match: z.enum(["literal", "regex"]).optional(),
   ignoreCase: z.boolean().optional(),
-  in: parts.describe("Content to search; defaults to dialogue").optional(),
+  in: parts
+    .describe(
+      "Content to search (dialogue, tool_calls, tool_results, or aliases tools/all); defaults to dialogue",
+    )
+    .optional(),
   context: context.describe("Lines before/after each match; default 1"),
   limit: positive(100)
     .describe("Merged match windows per page; default 12")
@@ -170,7 +222,9 @@ export const dictGetParameters = {
   name: text.max(80).describe("Dictionary term name"),
   scope: z
     .enum(["local", "global"])
-    .describe("Restrict lookup to local or global; default checks local then global")
+    .describe(
+      "Restrict lookup to local or global; default checks local then global",
+    )
     .optional(),
   cwd: dictListParameters.cwd,
 };
@@ -188,7 +242,10 @@ export function parseParameter<T extends z.ZodType>(
   return parsed.data;
 }
 
-export function parseParameters<T>(shape: z.ZodRawShape, options: T): T {
+export function parseParameters<S extends z.ZodRawShape, T extends object>(
+  shape: S,
+  options: T,
+): Omit<T, keyof S> & z.output<z.ZodObject<S>> {
   const parsed = z.object(shape).safeParse(options);
   if (!parsed.success)
     throw new Error(
@@ -197,14 +254,29 @@ export function parseParameters<T>(shape: z.ZodRawShape, options: T): T {
         .join("; "),
     );
   // Internal callers also carry cancellation signals and timeline-only controls.
-  return { ...options, ...parsed.data };
+  return { ...options, ...parsed.data } as Omit<T, keyof S> &
+    z.output<z.ZodObject<S>>;
 }
 
-export type SearchOptions = z.output<z.ZodObject<typeof searchParameters>> & {
+export type PartInput = z.output<typeof partInput>;
+export type SearchOptions = Omit<
+  z.output<z.ZodObject<typeof searchParameters>>,
+  "in"
+> & {
+  in?: PartInput[];
   signal?: AbortSignal;
 };
-export type ReadOptions = z.output<z.ZodObject<typeof readParameters>> & {
+export type ReadOptions = Omit<
+  z.output<z.ZodObject<typeof readParameters>>,
+  "in"
+> & {
+  in?: PartInput[];
   skipInjected?: boolean;
 };
-export type GrepOptions = z.output<z.ZodObject<typeof grepParameters>>;
+export type GrepOptions = Omit<
+  z.output<z.ZodObject<typeof grepParameters>>,
+  "in"
+> & {
+  in?: PartInput[];
+};
 export type ListOptions = z.output<z.ZodObject<typeof listParameters>>;

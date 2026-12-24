@@ -122,7 +122,7 @@ export function rowLines(
   selected: boolean,
   width: number,
 ): string[] {
-  const title = ` ${ink.blue(row.sessionId.split(":")[0])} ${oneLine(row.title) || "未命名会话"}`;
+  const title = ` ${ink.blue(row.sessionId.split(":")[0])} ${row.agent ? `[${row.agent}] ` : ""}${oneLine(row.title) || "未命名会话"}`;
   const time = ` · ${relativeTime(row.updatedAt)}`;
   const meta = ` ${pathLabel(row.cwd, Math.max(0, width - 1 - visibleWidth(time)))}${time}`;
   return [
@@ -295,6 +295,7 @@ export function metadataText(info: SessionMetadata): string {
     "## 会话元信息",
     `**标题**  ${oneLine(info.title)}`,
     `**来源**  ${info.source}`,
+    ...(info.agent ? [`**代理**  ${info.agent}`] : []),
     ...(info.source === "antigravity" && info.native.surface
       ? [
           `**界面**  ${info.native.surface === "app" ? "App" : info.native.surface === "cli" ? "CLI" : info.native.surface}`,

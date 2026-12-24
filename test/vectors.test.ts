@@ -201,6 +201,7 @@ test("LanceDB round trip, content cache, restart-safe queue and stale-vector che
   });
   for (const id of ["a", "b"]) {
     const tr = make(id);
+    tr.info.agent = id;
     db.put(tr, segmentTranscript(tr), "");
   }
   const first = await vectors.drain();
@@ -214,6 +215,16 @@ test("LanceDB round trip, content cache, restart-safe queue and stale-vector che
   assert.equal(
     (await vectors.search("conversation", { cwd: "/wrong" })).length,
     0,
+  );
+  assert.deepEqual(
+    (await vectors.search("conversation", { agent: "b" })).map(
+      (hit) => hit.segment.sessionId,
+    ),
+    ["pi:b"],
+  );
+  assert.deepEqual(
+    await vectors.search("conversation", { agent: "missing" }),
+    [],
   );
   const tr = make("a", "updated conversation");
   db.put(tr, segmentTranscript(tr), "");

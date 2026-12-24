@@ -62,6 +62,44 @@ async function fixture(t: TestContext, entries: unknown[], tail = "") {
   return { root, path, adapter, info: infos[0]! };
 }
 
+test("list and search lazily index only the bound session and tolerate refresh failures", async (t) => {
+  const { root, path, adapter } = await fixture(t, [
+    header(),
+    entry("u1", null, "user", "first marker"),
+  ]);
+  const cfg = config({ dataDir: join(root, "index") });
+  cfg.roots.pi = root;
+  const service = new SessionService(cfg);
+  t.after(() => service.close());
+  const prior = process.env.SESS_SESSION_ID;
+  t.after(() => {
+    if (prior === undefined) delete process.env.SESS_SESSION_ID;
+    else process.env.SESS_SESSION_ID = prior;
+  });
+  process.env.SESS_SESSION_ID = `pi:${header().id}`;
+  service.adapter = async () => adapter;
+  const load = t.mock.method(adapter, "load");
+  const discover = t.mock.method(adapter, "discover");
+  const query = { query: "freshmarker", cwd: "/project", lexicalOnly: true };
+  assert.deepEqual((await service.list({ refresh: false })).sessions, []);
+  assert.equal(load.mock.callCount(), 0);
+  const listed = await service.list({ scope: "all" });
+  assert.equal(listed.sessions![0].sessionId, process.env.SESS_SESSION_ID);
+  await service.search(query);
+  assert.equal(load.mock.callCount(), 1);
+  await appendFile(path, jsonl([entry("u2", "u1", "user", query.query)]));
+  assert.deepEqual(
+    (await service.search({ ...query, refresh: false })).results,
+    [],
+  );
+  assert.equal((await service.search(query)).results!.length, 1);
+  assert.equal(load.mock.callCount(), 2);
+  assert.equal(discover.mock.callCount(), 0);
+  await rm(path);
+  assert.equal((await service.list({ scope: "all" })).sessions!.length, 1);
+  assert.equal((await service.search(query)).results!.length, 1);
+});
+
 test("grep resolves exact Pi IDs and paths without duplicate loads and refreshes appended text", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "sess-pi-grep-"));
   const path = join(root, "session.jsonl");
@@ -979,3 +1017,120 @@ test(
     await adapter.close();
   },
 );
+
+test("named Pi sessions isolate dialogue, duplicates, operations, raw tools and cursors", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "sess-agents-"));
+  const cfg = config({ dataDir: join(root, "index") });
+  cfg.roots.pi = root;
+  const service = new SessionService(cfg);
+  const prior = process.env.PI_SESSION_FILE;
+  t.after(async () => {
+    if (prior === undefined) delete process.env.PI_SESSION_FILE;
+    else process.env.PI_SESSION_FILE = prior;
+    await service.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const binding = (sessionId: string, name: string | null) => ({
+    type: "custom",
+    id: "binding",
+    parentId: "t",
+    customType: "sess.agent",
+    timestamp: "2026-12-01T00:00:00Z",
+    data: { v: 1, sessionId, name },
+  });
+  const file = (id: string) => join(root, id + ".jsonl");
+  for (const [id, name] of [
+    ["a", "阿岚"],
+    ["b", "小河"],
+    ["c", "阿岚"],
+    ["d", "阿岚"],
+    ["fork", "小河"],
+  ] as const) {
+    await writeFile(
+      file(id),
+      jsonl([
+        header(id),
+        entry("u", null, "user", "unicorn decision"),
+        entry("t", "u", "assistant", [
+          {
+            type: "toolCall",
+            name: "bash",
+            id: "call",
+            arguments: { command: "git status" },
+          },
+        ]),
+        binding(id === "fork" ? "b" : id, name),
+      ]),
+    );
+  }
+  process.env.PI_SESSION_FILE = file("d");
+  assert.equal((await service.current()).agent, "阿岚");
+  assert.deepEqual(
+    (await service.index({ sources: ["pi"], embed: false })).errors,
+    [],
+  );
+  assert.equal((await service.info("pi:fork")).info?.agent, null);
+  assert.equal(
+    (await service.info("pi:a")).info?.updatedAt,
+    Date.parse(timestamp),
+  );
+  assert.deepEqual(
+    service.agents().agents.map((a) => [a.name, a.sessions]),
+    [
+      ["小河", 1],
+      ["阿岚", 3],
+    ],
+  );
+  const query = { scope: "all" as const, agent: "self", exclude: ["current"] };
+  const page = await service.list({ ...query, limit: 1 });
+  assert.equal(page.sessions![0]!.sessionId, "pi:c");
+  assert.ok(page.nextCursor);
+  await assert.rejects(
+    service.list({
+      ...query,
+      agent: "小河",
+      limit: 1,
+      cursor: page.nextCursor,
+    }),
+    /Cursor/,
+  );
+  const hits = await service.search({ ...query, query: "unicorn" });
+  assert.equal(hits.results!.length, 1);
+  const hit = hits.results![0]!;
+  assert.equal(hit.agent, "阿岚");
+  assert.deepEqual(
+    hit.related.map((x) => x.agent),
+    ["阿岚"],
+  );
+  assert.equal((await service.read({ ref: hit.ref })).agent, "阿岚");
+  const ops = await service.search({ ...query, query: "bash", ops: true });
+  assert.ok(ops.results!.length);
+  assert.ok(
+    ops.results!.every((x) => x.agent === "阿岚" && x.sessionId !== "pi:d"),
+  );
+  const raw = await service.search({
+    ...query,
+    query: "status",
+    in: ["tool_calls"],
+  });
+  assert.deepEqual(raw.results!.map((x) => x.sessionId).sort(), [
+    "pi:a",
+    "pi:c",
+  ]);
+  process.env.PI_SESSION_FILE = file("fork");
+  await assert.rejects(
+    service.search({ ...query, query: "unicorn" }),
+    /anonymous/,
+  );
+  await appendFile(
+    file("fork"),
+    jsonl([{ ...binding("fork", "小河"), id: "new", parentId: "binding" }]),
+  );
+  assert.equal((await service.current()).agent, "小河");
+  await appendFile(
+    file("fork"),
+    jsonl([{ ...binding("fork", null), id: "clear", parentId: "new" }]),
+  );
+  assert.equal((await service.current()).agent, null);
+  await assert.rejects(service.list({ agent: "<bad>" }), /agent/);
+});

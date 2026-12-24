@@ -171,8 +171,46 @@ test("CLI wires exclusions, tool blocks, dialogue filters, metadata refs and str
     "--no-refresh",
   );
   assert.equal(singleMessage.raw.text, original);
+  const read = (...args: string[]) =>
+    cli("read", "pi:cli", "--no-refresh", ...args);
+  const range = await read("--message", "2-4");
+  assert.deepEqual(range, await read("--from", "2", "--to", "4"));
+  assert.deepEqual(range, await read("--around", "3", "-C", "1"));
+  assert.match(range.text, /Page: #2–#4/);
+  assert.match(range.text, /Expand: sess read --ref r\.[\w-]+ --view raw/);
+  assert.deepEqual(await read("--around", "1"), await read("--message", "1-4"));
+  const page = await read(
+    "--around",
+    "4",
+    "-C",
+    "0",
+    "--view",
+    "raw",
+    "--max-chars",
+    "10",
+  );
+  assert.match(page.text, /Page: #4 · partial/);
+  assert.ok(page.nextCursor);
+  const find = (...args: string[]) =>
+    cli("grep", "pi:cli", "create|deja", "--no-refresh", ...args);
+  const hits = await find();
+  assert.deepEqual(
+    hits.matches.map((hit: { messageNumber: number }) => hit.messageNumber),
+    [1, 5],
+  );
+  assert.doesNotMatch(hits.text, /Expand:/);
+  assert.deepEqual(await find("-E"), hits);
+  assert.deepEqual((await find("-F")).matches, []);
   for (const [args, error] of [
-    [["read", "pi:cli", "--message", "abc"], /message/],
+    [["read", "pi:cli", "--message", "abc"], /--message 118-122/],
+    [["read", "pi:cli", "--message", "4-1"], /ascending range/],
+    [["read", "--message", "2-4", "--from", "1"], /cannot be used/],
+    [["read", "--around", "4", "--message", "3"], /cannot be used/],
+    [["read", "--around", "4", "-C", "11"], /0 to 10/],
+    [["read", "--view", "summary"], /preview.*raw.*tools/],
+    [["read", "current", "--list"], /sess list/],
+    [["search", "--scope", "current", "test"], /sess grep current/],
+    [["grep", "pi:cli", "a", "-EF"], /cannot be used/],
     [["read", "pi:cli", "--limit", "101"], /limit/],
     [["read", "pi:cli", "--tail", "2", "--limit", "1"], /tail or limit/],
     [["search", "needle", "--all", "--cwd", dir], /scope=all or cwd/],
@@ -279,4 +317,161 @@ test("CLI help separates retrieval from maintenance and groups read options by p
   assert.match(read, /--message <n>/);
   assert.match(read, /-n, --limit <n>/);
   assert.doesNotMatch(read, /--(?:count|turn|include) </);
+});
+
+test("CLI grep/read parameter consistency: --in aliases, --view rejection on grep, and miss guidance", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "sess-cli-in-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(
+    join(dir, "config.json"),
+    JSON.stringify({ embedding: { enabled: false } }),
+  );
+  const piFile = join(dir, "one.jsonl");
+  const ts = "2026-12-05T10:00:00Z";
+  writeFileSync(
+    piFile,
+    [
+      { type: "session", id: "one", version: 3, timestamp: ts, cwd: dir },
+      {
+        type: "message",
+        id: "u1",
+        parentId: null,
+        timestamp: ts,
+        message: { role: "user", content: "check opIndex behavior" },
+      },
+      {
+        type: "message",
+        id: "a1",
+        parentId: "u1",
+        timestamp: ts,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              id: "call_1",
+              name: "bash",
+              arguments: { command: "echo CALL_ONLY_TOKEN" },
+            },
+          ],
+        },
+      },
+      {
+        type: "message",
+        id: "r1",
+        parentId: "a1",
+        timestamp: ts,
+        message: {
+          role: "toolResult",
+          toolCallId: "call_1",
+          toolName: "bash",
+          isError: false,
+          content: [{ type: "text", text: "RESULT_ONLY_TOKEN opIndex=2" }],
+        },
+      },
+      {
+        type: "message",
+        id: "f1",
+        parentId: "r1",
+        timestamp: ts,
+        message: { role: "assistant", content: "all verified", stopReason: "stop" },
+      },
+    ]
+      .map((row) => JSON.stringify(row))
+      .join("\n") + "\n",
+  );
+  const service = new SessionService(
+    config({ dataDir: dir, roots: { pi: dir } }),
+  );
+  try {
+    const idx = await service.index({ sources: ["pi"], embed: false });
+    assert.deepEqual(idx.errors, []);
+  } finally {
+    await service.close();
+  }
+  const runText = (...args: string[]) =>
+    execute(process.execPath, [
+      "--disable-warning=ExperimentalWarning",
+      "--import",
+      "tsx",
+      resolve("src/cli.ts"),
+      "--data-dir",
+      dir,
+      ...args,
+    ]);
+
+  // Default grep searches indexed dialogue only and suggests --in all on miss
+  const miss = (await runText("grep", "pi:one", "RESULT_ONLY_TOKEN", "--no-refresh")).stdout;
+  assert.match(miss, /No matches in indexed dialogue/);
+  assert.match(miss, /Search tool payloads too: sess grep pi:one RESULT_ONLY_TOKEN --in all/);
+
+  // --in all expands to dialogue,tool_calls,tool_results
+  const allJson = JSON.parse(
+    (
+      await runText(
+        "--json",
+        "grep",
+        "pi:one",
+        "CALL_ONLY_TOKEN|RESULT_ONLY_TOKEN|verified",
+        "--in",
+        "all",
+        "--no-refresh",
+      )
+    ).stdout,
+  );
+  assert.deepEqual(
+    new Set(allJson.matches.map((m: { part: string }) => m.part)),
+    new Set(["dialogue", "tool_calls", "tool_results"]),
+  );
+
+  // --in tools works on read and grep
+  const toolsJson = JSON.parse(
+    (
+      await runText(
+        "--json",
+        "read",
+        "pi:one",
+        "--from",
+        "2",
+        "--to",
+        "2",
+        "--view",
+        "tools",
+        "--in",
+        "tools",
+        "--no-refresh",
+      )
+    ).stdout,
+  );
+  assert.deepEqual(
+    toolsJson.toolEntries.map((e: { part: string }) => e.part),
+    ["tool_calls", "tool_results"],
+  );
+
+  // grep --view raw fails cleanly on stderr (never stdout) with exact recovery hint
+  let viewErr: { stdout: string; stderr: string; code: number } | undefined;
+  try {
+    await runText("grep", "pi:one", "opIndex", "--view", "raw", "--no-refresh");
+  } catch (err: any) {
+    viewErr = { stdout: err.stdout, stderr: err.stderr, code: err.code };
+  }
+  assert.ok(viewErr);
+  assert.equal(viewErr.code, 1);
+  assert.equal(viewErr.stdout, "");
+  assert.match(viewErr.stderr, /grep does not accept --view raw/);
+  assert.match(viewErr.stderr, /--in all/);
+  assert.match(viewErr.stderr, /sess read --ref <ref> --view raw/);
+
+  // Invalid --in raw reports allowed values/aliases and points to --view raw
+  let inErr: { stdout: string; stderr: string; code: number } | undefined;
+  try {
+    await runText("grep", "pi:one", "opIndex", "--in", "raw", "--no-refresh");
+  } catch (err: any) {
+    inErr = { stdout: err.stdout, stderr: err.stderr, code: err.code };
+  }
+  assert.ok(inErr);
+  assert.equal(inErr.code, 1);
+  assert.equal(inErr.stdout, "");
+  assert.match(inErr.stderr, /dialogue, tool_calls, tool_results/);
+  assert.match(inErr.stderr, /--view raw/);
 });

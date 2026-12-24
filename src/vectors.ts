@@ -60,6 +60,8 @@ export class Embedder {
           input: texts,
           truncate: false,
           keep_alive: "10m",
+          // 索引分段硬上限 1600 token；4096 留余量，避免 Ollama 按模型默认 32K 分配显存。
+          options: { num_ctx: 4096 },
         }),
         signal: combinedSignal(180_000, signal),
         redirect: "error",
@@ -382,6 +384,14 @@ export class Vectors {
     const predicates: string[] = [
       f.kind === "operations" ? "id LIKE 'ops:%'" : "id NOT LIKE 'ops:%'",
     ];
+    if (f.agent !== undefined) {
+      const ids = this.store.db
+        .prepare("SELECT session_id FROM session_agents WHERE agent=?")
+        .all(f.agent)
+        .map((row) => quote(String(row.session_id)));
+      if (!ids.length) return [];
+      predicates.push(`session_id IN (${ids.join(",")})`);
+    }
     if (f.sources?.length)
       predicates.push(`source IN (${f.sources.map(quote).join(",")})`);
     if (f.cwd !== undefined) predicates.push(`cwd=${quote(f.cwd)}`);

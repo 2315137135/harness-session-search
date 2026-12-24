@@ -33,7 +33,11 @@ export class RegexMatcher {
       const onMessage = (message: { error?: string; hits: number[] }) => {
         cleanup();
         message.error
-          ? reject(new Error(message.error))
+          ? reject(
+              new Error(
+                `${message.error}; for literal text use -F (match=literal)`,
+              ),
+            )
           : resolve(new Set(message.hits));
       };
       const onError = (error: Error) => {

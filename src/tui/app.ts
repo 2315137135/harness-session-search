@@ -43,6 +43,7 @@ type Action =
   | "copy"
   | "directory"
   | "source"
+  | "agent"
   | "refresh"
   | "info"
   | "quit";
@@ -108,6 +109,7 @@ export async function openTui(
   let mode: Mode = "list";
   let narrow = terminal.columns < 100,
     sourceIndex = 0,
+    agent: string | undefined,
     scope: "cwd" | "all" = "all";
   let page: "preview" | "conversation" = "preview";
   let summary = "正在打开索引…",
@@ -158,6 +160,7 @@ export async function openTui(
     query: input.getValue().trim(),
     cwd: process.cwd(),
     scope,
+    agent,
     sources: SOURCES[sourceIndex] ? [SOURCES[sourceIndex]!] : undefined,
     ops: false,
   });
@@ -213,13 +216,19 @@ export async function openTui(
     return undefined;
   };
   const left = new ScrollView(list, scrollbar);
+  const filterValues = (): number[] => [
+    scope === "cwd" ? 1 : 0,
+    sourceIndex,
+    agent ? filters.agents.indexOf(agent) + 1 : 0,
+  ];
   const filters = new FilterBar(
-    () => [scope === "cwd" ? 1 : 0, sourceIndex],
+    filterValues,
     (group, value) => {
-      const previous = [scope === "cwd" ? 1 : 0, sourceIndex][group];
+      const previous = filterValues()[group];
       if (previous === value) return;
       if (group === 0) scope = value ? "cwd" : "all";
       else if (group === 1) sourceIndex = value;
+      else agent = filters.agents[value - 1];
       search(true);
     },
     leaveSearch,
@@ -697,6 +706,11 @@ export async function openTui(
   }
   function connect() {
     client = new TuiClient(cfg);
+    client.onAgents = (names) => {
+      filters.agents =
+        agent && !names.includes(agent) ? [agent, ...names] : names;
+      render();
+    };
     client.onSearch = (response) => {
       if (response.id !== queryId || suspended || exiting) return;
       const sameQuery = appliedId === response.id;
@@ -777,6 +791,7 @@ export async function openTui(
     { label: "复制完整恢复命令", key: "c", action: "copy" },
     { label: "切换目录范围", key: "d", action: "directory" },
     { label: "切换会话来源", key: "s", action: "source" },
+    { label: "切换具名代理", key: "a", action: "agent" },
     { label: "刷新索引快照", key: "F5", action: "refresh" },
     { label: "查看元信息与源文件", key: "m", action: "info" },
     { label: "退出 sess", key: "Ctrl+C", action: "quit" },
@@ -1005,7 +1020,7 @@ export async function openTui(
       setMode("search");
       return;
     }
-    const group = ["directory", "source"].indexOf(action);
+    const group = ["directory", "source", "agent"].indexOf(action);
     if (group >= 0) {
       leaveSearch();
       filters.cycle(group);
@@ -1185,7 +1200,7 @@ export async function openTui(
       }
       return { consume: true };
     }
-    const group = ["d", "s"].indexOf(data);
+    const group = ["d", "s", "a"].indexOf(data);
     if (group >= 0) {
       filters.cycle(group);
       return { consume: true };

@@ -12,7 +12,13 @@ import type {
   OperationEvidence,
   RawMessage,
 } from "./types.js";
-import { toolPreview } from "./tool-preview.js";
+import {
+  formatToolStatus,
+  toolCallId,
+  toolCallName,
+  toolPreview,
+  toolResultStatus,
+} from "./tool-preview.js";
 import {
   parseParameters,
   readParameters,
@@ -25,7 +31,7 @@ import {
   listParameters,
   type ListOptions,
 } from "./parameters.js";
-import { sessionId, SOURCES, SESSION_ID } from "./types.js";
+import { agentName, sessionId, SOURCES, SESSION_ID } from "./types.js";
 import {
   Store,
   type Filter,
@@ -41,6 +47,7 @@ import { RegexMatcher } from "./regex.js";
 import {
   searchResultBlock,
   searchTimeline,
+  shellQuote,
   type SearchTimelineEntry,
   markdownPreview,
   queryTerms,
@@ -53,13 +60,25 @@ import {
   type Preview,
 } from "./presentation.js";
 
+export class CursorMismatchError extends Error {
+  readonly code = "SESS_CURSOR_MISMATCH";
+  constructor(reason: string) {
+    super(
+      `${reason}. Continue with the original arguments, or drop --cursor to start a new query.`,
+    );
+    this.name = "CursorMismatchError";
+  }
+}
+
 export interface Result {
   text: string;
   nextCursor?: string;
   warnings?: string[];
   metrics?: Record<string, number>;
   session?: string;
+  agent?: string | null;
   scope?: {
+    agent?: string;
     mode: "cwd" | "all";
     cwd?: string;
     not?: string[];
@@ -88,9 +107,17 @@ export interface Result {
     part: string;
     ref?: string;
   };
+  toolRead?: {
+    command: string;
+    from?: number;
+    through: number;
+    toolCount?: number;
+    tools?: Record<string, number>;
+  };
   info?: SessionMetadata;
 }
 export interface ListedHit {
+  agent?: string | null;
   sessionId: string;
   source: Source;
   title: string;
@@ -108,9 +135,15 @@ export interface ToolEntry {
   ref: string;
   text: string;
   originalChars: number;
+  callId?: string;
+  toolName?: string;
+  status?: "ok" | "error";
+  exitCode?: number;
+  pairedRef?: string;
   raw?: { offset: number; end: number; remainingChars: number };
 }
 export interface SearchHit {
+  agent?: string | null;
   sessionId: string;
   title: string;
   cwd: string;
@@ -127,6 +160,7 @@ export interface SearchHit {
   operations?: OperationEvidence[];
   request?: { messageNumber: number; text: string; ref: string };
   related: {
+    agent?: string | null;
     sessionId: string;
     ref: string;
     size: { messages: number; chars: number };
@@ -155,7 +189,13 @@ export interface TimelineItem {
     totalChars: number;
     remainingChars: number;
   };
-  toolRead?: { command: string; through: number };
+  toolRead?: {
+    command: string;
+    from?: number;
+    through: number;
+    toolCount?: number;
+    tools?: Record<string, number>;
+  };
 }
 export interface GrepHit {
   messageNumber: number;
@@ -172,6 +212,7 @@ export interface GrepHit {
   omittedChars: number;
 }
 export interface SessionMetadata {
+  agent?: string | null;
   sessionId: string;
   source: Source;
   nativeId: string;
@@ -397,7 +438,7 @@ export class SessionService {
         )
       )
         return { sid: cached.id, loaded: true };
-      const transcript = await adapter.load({
+      const sid = await this.importPi(adapter, {
         source: "pi",
         nativeId: "",
         title: "",
@@ -407,18 +448,7 @@ export class SessionService {
         locator: target,
         stamp: "",
       });
-      if (!this.store.unchanged(transcript.info))
-        await writerLock(this.cfg.dataDir, async () => {
-          this.store.put(
-            transcript,
-            [
-              ...segmentTranscript(transcript),
-              ...(await operationSegments(transcript)),
-            ],
-            "",
-          );
-        });
-      return { sid: sessionId(transcript.info), loaded: true };
+      return { sid, loaded: true };
     }
     if (SESSION_ID.test(target) && !this.store.getInfo(target)) {
       const [source, ...rest] = target.split(":");
@@ -433,6 +463,8 @@ export class SessionService {
         : adapter.discover({ root, ids: [nativeId] });
       for await (const info of candidates) {
         if (sessionId(info) !== target) continue;
+        if (info.source === "pi")
+          return { sid: await this.importPi(adapter, info), loaded: true };
         const transcript = await adapter.load(info);
         await writerLock(this.cfg.dataDir, async () => {
           this.store.put(
@@ -458,6 +490,17 @@ export class SessionService {
     if (refresh && !loaded) await this.refresh(sid);
     return sid;
   }
+  agents() {
+    const agents = this.store.agents();
+    const text =
+      agents
+        .map(
+          (a) =>
+            `${a.name} · ${a.sessions} sessions · ${new Date(a.updatedAt).toISOString()} · ${a.title}`,
+        )
+        .join("\n") || "No named agents in this index.";
+    return { agents, text };
+  }
   async current(): Promise<Record<string, unknown>> {
     const id = await this.resolveFresh("current");
     const info = this.store.getInfo(id)!;
@@ -466,7 +509,13 @@ export class SessionService {
         "SELECT count(*) messages,max(seq) lastMessage FROM messages WHERE session_id=? AND active=1",
       )
       .get(id);
-    return { session: id, cwd: info.cwd, title: info.title, ...counts };
+    return {
+      session: id,
+      agent: info.agent ?? null,
+      cwd: info.cwd,
+      title: info.title,
+      ...counts,
+    };
   }
   async info(value = "current", refresh = true): Promise<Result> {
     parseParameters(infoParameters, { session: value, refresh });
@@ -539,6 +588,7 @@ export class SessionService {
           command: `${info.cwd ? `cd ${shellQuote(info.cwd)} && ` : ""}${argv.map(shellQuote).join(" ")}`,
         };
     const data: SessionMetadata = {
+      agent: info.agent ?? null,
       sessionId: sid,
       source: info.source,
       nativeId: info.nativeId,
@@ -561,7 +611,7 @@ export class SessionService {
       native,
     };
     return {
-      text: `[${sid}] ${info.title}\ncwd=${info.cwd}\nsource=${info.source} native-id=${info.nativeId}\nlocator=${info.locator}\nsource-file=${sourceFile ?? "not exposed by source"}\nsource-available=${sourceAvailable ?? "unknown"}\ncreated=${new Date(info.createdAt).toISOString()} updated=${new Date(info.updatedAt).toISOString()}\nindexed=${metadata ? new Date(metadata.indexed_at).toISOString() : "unknown"}\n${data.size.messages} msgs / ${data.size.chars} chars\nbranches=${JSON.stringify(data.branches)}\ncapabilities=${JSON.stringify(data.capabilities)}${info.parentSessionId ? `\nparent=${info.parentSessionId}` : ""}${info.activity ? `\nactivity=${info.activity}` : ""}\nresume=${resume?.command ?? `unavailable; ${resumeUnavailableReason}`}\nnative=${JSON.stringify(native, null, 2)}`,
+      text: `[${sid}] ${info.title}${info.agent ? `\nagent=${info.agent}` : ""}\ncwd=${info.cwd}\nsource=${info.source} native-id=${info.nativeId}\nlocator=${info.locator}\nsource-file=${sourceFile ?? "not exposed by source"}\nsource-available=${sourceAvailable ?? "unknown"}\ncreated=${new Date(info.createdAt).toISOString()} updated=${new Date(info.updatedAt).toISOString()}\nindexed=${metadata ? new Date(metadata.indexed_at).toISOString() : "unknown"}\n${data.size.messages} msgs / ${data.size.chars} chars\nbranches=${JSON.stringify(data.branches)}\ncapabilities=${JSON.stringify(data.capabilities)}${info.parentSessionId ? `\nparent=${info.parentSessionId}` : ""}${info.activity ? `\nactivity=${info.activity}` : ""}\nresume=${resume?.command ?? `unavailable; ${resumeUnavailableReason}`}\nnative=${JSON.stringify(native, null, 2)}`,
       session: sid,
       info: data,
       warnings: sourceError
@@ -571,11 +621,33 @@ export class SessionService {
           : undefined,
     };
   }
+  // Pi can refresh the same growing file from a turn hook and a CLI query.
+  // Read under the writer lock so an older snapshot cannot replace a newer one.
+  private async importPi(adapter: Adapter, info: SessionInfo) {
+    return writerLock(this.cfg.dataDir, async () => {
+      const transcript = await adapter.load(info);
+      if (!this.store.unchanged(transcript.info)) {
+        this.store.put(
+          transcript,
+          [
+            ...segmentTranscript(transcript),
+            ...(await operationSegments(transcript)),
+          ],
+          "",
+        );
+      }
+      return sessionId(transcript.info);
+    });
+  }
   private async refresh(sid: string): Promise<void> {
     const info = this.store.getInfo(sid)!;
     const adapter = await this.adapter(info.source);
     if (adapter.inspect && this.store.unchanged(await adapter.inspect(info)))
       return;
+    if (info.source === "pi") {
+      await this.importPi(adapter, info);
+      return;
+    }
     const t = await adapter.load(info);
     if (!this.store.unchanged(t.info))
       await writerLock(this.cfg.dataDir, async () => {
@@ -585,6 +657,34 @@ export class SessionService {
           "",
         );
       });
+  }
+  private async refreshCurrentForQuery(options: ListOptions | SearchOptions) {
+    if (options.refresh === false || options.cursor) return;
+    try {
+      await this.resolveFresh("current");
+    } catch {
+      return;
+    }
+  }
+  private async resolveAgent(options: ListOptions | SearchOptions) {
+    if (options.agent?.trim() !== "self") {
+      await this.refreshCurrentForQuery(options);
+      return agentName(options.agent);
+    }
+    const sid =
+      options.refresh === false || options.cursor
+        ? await sessionIdentity("current")
+        : await this.resolveFresh("current");
+    const info = this.store.getInfo(sid);
+    if (!info)
+      throw new Error(
+        "Current session is not indexed. Refresh it or specify an agent name.",
+      );
+    if (!info.agent)
+      throw new Error(
+        "Current session is anonymous. Select an agent in Pi or specify an agent name.",
+      );
+    return info.agent;
   }
   async list(o: ListOptions = {}): Promise<Result> {
     o = parseParameters(listParameters, o);
@@ -599,7 +699,15 @@ export class SessionService {
       ...new Set(await Promise.all((o.exclude ?? []).map(sessionIdentity))),
     ].sort();
     const sources = o.sources ? [...new Set(o.sources)].sort() : undefined;
-    const filter = { cwd, sources, exclude, before: o.before, after: o.after };
+    const agent = await this.resolveAgent(o);
+    const filter = {
+      cwd,
+      sources,
+      agent,
+      exclude,
+      before: o.before,
+      after: o.after,
+    };
     const limit = o.limit ?? 10;
     const sig = hash(JSON.stringify({ kind: "list", ...filter, limit }));
     const position = o.cursor
@@ -613,11 +721,12 @@ export class SessionService {
         !Number.isFinite(position.updatedAt) ||
         typeof position.id !== "string")
     )
-      throw new Error("Cursor does not match list");
+      throw new CursorMismatchError("Cursor does not match list");
     const rows = this.store.recent(filter, limit + 1, position);
     const sessions = rows.slice(0, limit).map(
       (info): ListedHit => ({
         sessionId: sessionId(info),
+        agent: info.agent ?? null,
         source: info.source,
         title: info.title,
         cwd: info.cwd,
@@ -649,15 +758,15 @@ export class SessionService {
       ? sessions
           .map(
             (s, i) =>
-              `${i + 1}. [${s.sessionId}] ${short(s.title.replace(/\s+/g, " "), 120)}\n   updated ${time(s.updatedAt)} · created ${time(s.createdAt)} · ${s.size.messages} msgs / ${s.size.chars} chars${s.activity ? ` [${s.activity}]` : ""}${mode === "all" ? ` · cwd=${s.cwd}` : ""}`,
+              `${i + 1}. [${s.sessionId}] ${s.agent ? `[${s.agent}] ` : ""}${short(s.title.replace(/\s+/g, " "), 120)}\n   updated ${time(s.updatedAt)} · created ${time(s.createdAt)} · ${s.size.messages} msgs / ${s.size.chars} chars${s.activity ? ` [${s.activity}]` : ""}${mode === "all" ? ` · cwd=${s.cwd}` : ""}`,
           )
           .join("\n")
       : populated
         ? "No indexed sessions match these filters. Try --all or adjust filters; run sess index for newer histories."
         : "No indexed sessions yet. Run sess index to import local histories.";
     return {
-      text: `scope=${mode}${cwd ? ` (${cwd})` : ""} · indexed only${latestImportAt !== null ? ` · latest indexed record ${time(latestImportAt)}` : ""} · showing ${sessions.length}\n\n${body}${sessions.length ? "\n\nRead one: sess read <session> --tail 8" : ""}`,
-      scope: { mode, cwd, excluded: exclude },
+      text: `scope=${mode}${cwd ? ` (${cwd})` : ""}${agent ? ` agent=${agent}` : ""} · indexed only${latestImportAt !== null ? ` · latest indexed record ${time(latestImportAt)}` : ""} · showing ${sessions.length}\n\n${body}${sessions.length ? "\n\nRead one: sess read <session> --tail 8" : ""}`,
+      scope: { mode, cwd, agent, excluded: exclude },
       latestImportAt,
       sessions,
       nextCursor,
@@ -668,7 +777,8 @@ export class SessionService {
     };
   }
   async search(o: SearchOptions): Promise<Result> {
-    o = parseParameters(searchParameters, o);
+    const parsedOptions = parseParameters(searchParameters, o);
+    o = parsedOptions;
     if (o.scope === "all" && o.cwd !== undefined)
       throw new Error("Use scope=all or cwd, not both");
     if (o.before !== undefined && o.after !== undefined && o.after > o.before)
@@ -683,7 +793,14 @@ export class SessionService {
       throw new Error(
         "Use in for literal payload search or ops for indexed operation clues, not both",
       );
-    if (o.in?.some((p) => p !== "dialogue")) return this.searchRaw(o);
+    const agent = await this.resolveAgent(o);
+    const exclude = await Promise.all(
+      (o.exclude ?? []).map((id) =>
+        id === "current" ? sessionIdentity(id) : id,
+      ),
+    );
+    if (parsedOptions.in?.some((p) => p !== "dialogue"))
+      return this.searchRaw({ ...parsedOptions, agent, exclude });
     const parsed = parseSearchQuery(o.query);
     if (!parsed.query)
       throw new Error(
@@ -693,12 +810,13 @@ export class SessionService {
     const not = validateExclusions([...(o.not ?? []), ...parsed.not]);
     const limit = o.limit ?? 5;
     const f: Filter = {
+      agent,
       sources: o.sources,
       cwd: o.scope === "all" ? undefined : (o.cwd ?? process.cwd()),
       branches: o.branches,
       before: o.before,
       after: o.after,
-      exclude: o.exclude,
+      exclude,
       not,
     };
     const lexical = this.store.lexical(query, f);
@@ -871,14 +989,15 @@ export class SessionService {
       !Number.isSafeInteger(page.offset) ||
       page.offset < 0
     )
-      throw new Error("Cursor does not match query");
+      throw new CursorMismatchError("Cursor does not match query");
     const scope: NonNullable<Result["scope"]> = {
       mode: o.scope === "all" ? "all" : "cwd",
       cwd: f.cwd,
+      agent,
       not,
     };
     const lines: string[] = [
-      `scope=${scope.mode}${f.cwd ? ` cwd=${f.cwd} (exact)` : " (all projects)"} · ${o.ops ? "dialogue + indexed operation clues (not full tool payloads)" : "dialogue"}${not.length ? ` · excluding segments containing ${JSON.stringify(not)}` : ""}`,
+      `scope=${scope.mode}${scope.agent ? ` agent=${scope.agent}` : ""}${f.cwd ? ` cwd=${f.cwd} (exact)` : " (all projects)"} · ${o.ops ? "dialogue + indexed operation clues (not full tool payloads)" : "dialogue"}${not.length ? ` · excluding segments containing ${JSON.stringify(not)}` : ""}`,
     ];
     if (o.ops)
       lines.push(
@@ -900,7 +1019,8 @@ export class SessionService {
             seq: picked.messageNumber,
             role: picked.role ?? "message",
             ref: picked.ref,
-            text: picked.text,
+            text:
+              picked.text + (picked.preview?.clipped ? expand(picked.ref) : ""),
             hit: true,
           });
         const request = r.s.refs
@@ -924,7 +1044,9 @@ export class SessionService {
             seq: requestHit.messageNumber,
             role: "user",
             ref: requestHit.ref,
-            text: requestHit.text,
+            text:
+              requestHit.text +
+              (requestHit.text !== request?.text ? expand(requestHit.ref) : ""),
           });
         const operations = h.rows.find((row) => row.s.kind === "operations")?.s
           .evidence;
@@ -969,6 +1091,7 @@ export class SessionService {
         body.push(searchTimeline(timeline));
         const entry: SearchHit = {
           sessionId: h.sid,
+          agent: info.agent ?? null,
           title: info.title,
           cwd: info.cwd,
           updatedAt: info.updatedAt,
@@ -1009,11 +1132,12 @@ export class SessionService {
           const picked = pickExcerpt(this.store, alt, query);
           entry.related.push({
             sessionId: alt.sessionId,
+            agent: alt.info.agent ?? null,
             ref: picked.ref,
             size,
           });
           body.push(
-            `related [${alt.sessionId}] · ${size.messages} msgs / ${formatChars(size.chars)} chars · updated=${new Date(alt.info.updatedAt).toISOString().slice(0, 16)}Z${alt.info.activity ? ` [${alt.info.activity}]` : ""} · ${relatedHit === r ? "same hit" : "shared history hit"} ref="${picked.ref}"`,
+            `related [${alt.sessionId}]${alt.info.agent ? ` agent=${alt.info.agent}` : ""} · ${size.messages} msgs / ${formatChars(size.chars)} chars · updated=${new Date(alt.info.updatedAt).toISOString().slice(0, 16)}Z${alt.info.activity ? ` [${alt.info.activity}]` : ""} · ${relatedHit === r ? "same hit" : "shared history hit"} ref="${picked.ref}"`,
           );
         }
         if ((relatedHit?.alternativeCount ?? 0) > alternatives.length)
@@ -1027,6 +1151,7 @@ export class SessionService {
             {
               rank: page.offset + i + 1,
               session: h.sid,
+              agent: info.agent,
               title: info.title,
               cwd: info.cwd,
               updated: new Date(info.updatedAt).toISOString(),
@@ -1089,7 +1214,9 @@ export class SessionService {
       },
     };
   }
-  private async searchRaw(o: SearchOptions): Promise<Result> {
+  private async searchRaw(
+    o: Omit<SearchOptions, "in"> & { in?: Part[] },
+  ): Promise<Result> {
     const parts = o.in!;
     const not = validateExclusions(o.not ?? []);
     const cwd = o.scope === "all" ? undefined : (o.cwd ?? process.cwd());
@@ -1103,6 +1230,7 @@ export class SessionService {
         o.before,
         o.after,
         o.exclude,
+        o.agent,
         not,
       ]),
     );
@@ -1110,7 +1238,7 @@ export class SessionService {
       ? this.store.parseCursor<{ sig: string; after: string }>(o.cursor)
       : undefined;
     if (page && page.sig !== signature)
-      throw new Error("Cursor does not match payload search");
+      throw new CursorMismatchError("Cursor does not match payload search");
     const results: SearchHit[] = [];
     const warnings: string[] = [];
     const limit = o.limit ?? 5;
@@ -1120,8 +1248,9 @@ export class SessionService {
       skipping = !!page,
       next: string | undefined;
     let last = "";
-    for (const info of this.store.scanSessions({
+    for (let info of this.store.scanSessions({
       cwd,
+      agent: o.agent,
       sources: o.sources,
       exclude: o.exclude,
     })) {
@@ -1139,10 +1268,11 @@ export class SessionService {
       scanned++;
       const found: { raw: RawMessage; ref: string; excerpt: string }[] = [];
       try {
-        await this.resolveFresh(sid, true);
-        const fresh = this.store.getInfo(sid)!;
+        if (o.refresh !== false) await this.resolveFresh(sid, true);
+        info = this.store.getInfo(sid)!;
+        if (o.agent && info.agent !== o.agent) continue;
         for await (const raw of (await this.adapter(info.source)).raw(
-          fresh,
+          info,
           parts,
         )) {
           o.signal?.throwIfAborted();
@@ -1184,6 +1314,7 @@ export class SessionService {
       const first = found[0]!;
       results.push({
         sessionId: sid,
+        agent: info.agent ?? null,
         title: info.title,
         cwd: info.cwd,
         updatedAt: info.updatedAt,
@@ -1196,7 +1327,7 @@ export class SessionService {
         excerpt: found
           .map(
             (hit) =>
-              `#${hit.raw.seq} ${hit.raw.role} [${hit.raw.part}]\n${hit.excerpt}\nref=${hit.ref}`,
+              `#${hit.raw.seq} ${hit.raw.role} [${hit.raw.part}]\n${hit.excerpt}\nref=${hit.ref}${hit.excerpt !== hit.raw.text ? expand(hit.ref) : ""}`,
           )
           .join("\n\n"),
         via: [...new Set(found.map((hit) => hit.raw.part))],
@@ -1211,16 +1342,18 @@ export class SessionService {
     const scope: NonNullable<Result["scope"]> = {
       mode: cwd === undefined ? "all" : "cwd",
       cwd,
+      agent: o.agent,
       not,
     };
     const text = [
-      `scope=${scope.mode}${cwd ? ` cwd=${cwd} (exact)` : " (all projects)"} · ${parts.join(",")} · literal, case-insensitive`,
+      `scope=${scope.mode}${scope.agent ? ` agent=${scope.agent}` : ""}${cwd ? ` cwd=${cwd} (exact)` : " (all projects)"} · ${parts.join(",")} · literal, case-insensitive`,
       `Reading source payloads of indexed sessions only; up to 3 hits/session. Scanned ${scanned}; unavailable ${unavailable}.${next ? " More sessions remain; continue with cursor." : ""}`,
       ...results.map((hit, i) =>
         searchResultBlock(
           {
             rank: i + 1,
             session: hit.sessionId,
+            agent: hit.agent ?? undefined,
             title: hit.title,
             cwd: hit.cwd,
             hit: hit.via.join(","),
@@ -1246,15 +1379,21 @@ export class SessionService {
     return this.sourceWarnings(await this.readResult(o));
   }
   private sourceWarnings(result: Result): Result {
-    const warning = result.session
-      ? this.store.getInfo(result.session)?.native?.readWarning
+    const info = result.session
+      ? this.store.getInfo(result.session)
       : undefined;
+    if (info) {
+      result.agent = info.agent ?? null;
+      if (info.agent) result.text = `agent=${info.agent}\n${result.text}`;
+    }
+    const warning = info?.native?.readWarning;
     return typeof warning === "string"
       ? { ...result, warnings: [...(result.warnings ?? []), warning] }
       : result;
   }
   private async readResult(o: ReadOptions): Promise<Result> {
-    o = parseParameters(readParameters, o);
+    const parsedOptions = parseParameters(readParameters, o);
+    o = parsedOptions;
     if (o.ref && o.message !== undefined)
       throw new Error("Use ref or message, not both");
     if (o.tail !== undefined && o.limit !== undefined)
@@ -1288,7 +1427,7 @@ export class SessionService {
       (r?.part && r.part !== "dialogue") ||
       o.in?.some((part) => part !== "dialogue");
     if (r?.part && r.part !== "dialogue" && o.view === undefined)
-      o = { ...o, view: "raw" };
+      parsedOptions.view = o.view = "raw";
     if (
       !toolTimeline &&
       (o.ref || o.message !== undefined) &&
@@ -1307,7 +1446,9 @@ export class SessionService {
     )
       throw new Error("to must be a message number at or after from");
     if (o.context !== undefined && (o.view !== "tools" || !o.ref))
-      throw new Error("context requires --view tools with a tool ref");
+      throw new Error(
+        "context requires --around 121 or --view tools with a tool ref",
+      );
     if (o.context !== undefined && r?.part !== "tool_calls")
       throw new Error(
         "context requires a tool-call ref; use from/to for message ranges",
@@ -1318,6 +1459,16 @@ export class SessionService {
     )
       throw new Error(
         "Tool reads use from/to or a tool ref, not tail/text-only/no-merge-tools",
+      );
+    if (!toolTimeline && o.last !== undefined)
+      throw new Error(
+        "last applies to tool reads (--view tools or --in tool_calls/tool_results); use tail for dialogue",
+      );
+    if (o.last !== undefined && (o.ref || o.tail !== undefined))
+      throw new Error("last uses from/to or a session, not ref/tail");
+    if (!toolTimeline && (o.tool !== undefined || o.errorsOnly))
+      throw new Error(
+        "tool/errorsOnly apply to tool reads (--view tools or --in tool_calls/tool_results)",
       );
     const sid = await this.resolveFresh(
       r?.session ?? o.session ?? "current",
@@ -1333,7 +1484,7 @@ export class SessionService {
     const size = this.store.sessionSize(sid);
     const header = `[${sid}] ${short(info.title, 80)}\ncwd=${info.cwd} · ${size.messages} msgs / ${formatChars(size.chars)} chars${info.parentSessionId ? ` · forked-from=${info.parentSessionId}` : ""}\n`;
     if (toolTimeline) {
-      return this.readToolTimeline(info, o, max, header);
+      return this.readToolTimeline(info, parsedOptions, max, header);
     }
     if (r || o.message !== undefined) {
       const m = r
@@ -1358,7 +1509,7 @@ export class SessionService {
           !Number.isSafeInteger(c.offset) ||
           c.offset < 0
         )
-          throw new Error("Cursor does not match message");
+          throw new CursorMismatchError("Cursor does not match message");
         offset = c.offset;
       }
       if (offset > m.text.length)
@@ -1368,6 +1519,7 @@ export class SessionService {
         !m.text.trim() && m.tools.length
           ? this.timelineMessage(sid, m)
           : undefined;
+      const turnTools = !toolItem ? this.turnToolRead(sid, m) : undefined;
       if (o.view !== "raw" && !o.cursor && !toolItem) {
         const preview = markdownPreview(m.text, max, { focus: r?.offset });
         for (const piece of preview.pieces)
@@ -1380,14 +1532,16 @@ export class SessionService {
                 ...this.timelineMessage(sid, m),
                 preview,
                 text: previewText(preview),
+                ...(turnTools ? { toolRead: turnTools } : {}),
               },
             ],
+            ...(turnTools ? { toolRead: turnTools } : {}),
             text: `${header}${label} [preview clipped; ${preview.pieces.length}/${sections(m.text).length} sections]\n${renderedPreviewPieces(
               preview,
             )
               .map((p) => `${p.text}\nref=${p.ref}`)
-              .join("\n\n")}\nVerbatim: sess read --ref <ref> --view raw
-From start: sess read ${shellQuote(sid)} --message ${m.seq} --view raw`,
+              .join("\n\n")}${expand(o.ref ?? preview.pieces[0]!.ref!)}
+From start: sess read ${shellQuote(sid)} --message ${m.seq} --view raw${turnTools ? `\n${turnToolsBlock(turnTools)}` : ""}`,
           };
         }
       }
@@ -1403,6 +1557,7 @@ From start: sess read ${shellQuote(sid)} --message ${m.seq} --view raw`,
       return {
         session: sid,
         messages: toolItem ? [toolItem] : undefined,
+        ...(turnTools ? { toolRead: turnTools } : {}),
         raw: {
           text,
           messageNumber: m.seq,
@@ -1414,7 +1569,7 @@ From start: sess read ${shellQuote(sid)} --message ${m.seq} --view raw`,
           part: "dialogue",
           ref: this.store.reference(sid, m.nativeId, offset),
         },
-        text: `${header}${label} [original chars ${offset}-${offset + text.length}/${m.text.length}]${toolItem ? " [no dialogue text; tool data not included]" : ""}\n${text}${toolItem ? `\ntools: ${clipWithCount(m.tools.join(", "), 180)}\n${toolReadHint(toolItem)}` : ""}${next ? `\n[Message continues; ${m.text.length - offset - text.length} chars remaining]` : ""}`,
+        text: `${header}${label} [original chars ${offset}-${offset + text.length}/${m.text.length}]${toolItem ? " [no dialogue text; tool data not included]" : ""}\n${text}${toolItem ? `\ntools: ${clipWithCount(m.tools.join(", "), 180)}\n${toolReadHint(toolItem)}` : ""}${next ? `\n[Message continues; ${m.text.length - offset - text.length} chars remaining]` : ""}${turnTools ? `\n${turnToolsBlock(turnTools)}` : ""}`,
         nextCursor: next,
       };
     }
@@ -1455,7 +1610,9 @@ From start: sess read ${shellQuote(sid)} --message ${m.seq} --view raw`,
       (after.offset !== undefined &&
         (!Number.isSafeInteger(after.offset) || after.offset < 0))
     )
-      throw new Error("Cursor does not match session or timeline filters");
+      throw new CursorMismatchError(
+        "Cursor does not match session or timeline filters",
+      );
     const count = tail ?? o.limit ?? 12;
     const lines = [header];
     const items: TimelineItem[] = [];
@@ -1500,6 +1657,28 @@ From start: sess read ${shellQuote(sid)} --message ${m.seq} --view raw`,
         );
         remaining -= item.text.length;
       }
+      if (
+        item.kind === "message" &&
+        item.role === "assistant" &&
+        !item.injected &&
+        !item.toolRead
+      ) {
+        const message = this.store.message(
+          sid,
+          this.store.parseReference(item.ref).message,
+        );
+        const turnTools = message ? this.turnToolRead(sid, message) : undefined;
+        if (
+          turnTools &&
+          !items.some(
+            (prev) =>
+              prev.kind === "tools" &&
+              prev.firstSeq <= turnTools.through &&
+              prev.lastSeq >= turnTools.from,
+          )
+        )
+          item.toolRead = turnTools;
+      }
       const line =
         item.kind === "tools"
           ? `#${item.firstSeq}${item.lastSeq !== item.firstSeq ? `~#${item.lastSeq}` : ""} tool ×${item.toolCount}${item.active ? "" : " [historical branch]"} · ${clipWithCount(
@@ -1508,7 +1687,7 @@ From start: sess read ${shellQuote(sid)} --message ${m.seq} --view raw`,
                 .join(", "),
               180,
             )} · ${item.messageCount} msgs\n${toolReadHint(item)}`
-          : `#${item.firstSeq} ${item.role}${item.final ? " [final]" : ""}${item.active ? "" : " [historical branch]"} ${item.raw ? `[original chars ${item.raw.offset}-${item.raw.end}/${item.raw.totalChars}]` : `[preview${item.preview?.clipped ? " clipped" : ""}]`}\n${item.text}\n  ref=${item.ref}${item.toolRead ? `\n${toolReadHint(item)}` : ""}`;
+          : `#${item.firstSeq} ${item.role}${item.final ? " [final]" : ""}${item.active ? "" : " [historical branch]"} ${item.raw ? `[original chars ${item.raw.offset}-${item.raw.end}/${item.raw.totalChars}]` : `[preview${item.preview?.clipped ? " clipped" : ""}]`}\n${item.text}\n  ref=${item.ref}${item.preview?.clipped ? expand(item.ref) : ""}${item.toolRead ? `\n${toolReadHint(item)}` : ""}`;
       if (
         o.view !== "raw" &&
         items.length &&
@@ -1539,6 +1718,28 @@ From start: sess read ${shellQuote(sid)} --message ${m.seq} --view raw`,
     }
     if (after.mid && !items.length)
       throw new Error("Timeline message changed; repeat the read");
+    if (items.length) {
+      const first = items[0]!;
+      const last = items.at(-1)!;
+      lines[0] += pageRange(
+        first.firstSeq,
+        last.lastSeq,
+        !!(first.raw?.offset || last.raw?.remainingChars),
+        !!next,
+      );
+    } else lines.push("No matching messages in this range.");
+    if (
+      next &&
+      !o.cursor &&
+      !o.role &&
+      !o.textOnly &&
+      !tail &&
+      o.to !== undefined &&
+      o.to - (from ?? 1) >= count
+    )
+      lines.push(
+        "Narrow the range with --role user or --text-only (restart without --cursor).",
+      );
     return {
       text: lines.join("\n"),
       session: sid,
@@ -1584,10 +1785,127 @@ From start: sess read ${shellQuote(sid)} --message ${m.seq} --view raw`,
       preview: m.injected ? undefined : preview,
       toolRead: m.tools.length
         ? {
-            command: toolReadCommand(sid, m.seq, m.seq),
+            command: toolReadCommand(sid, m.seq, m.seq, {
+              includeResults: this.sessionHasToolResults(sid),
+              branches: m.active ? undefined : "all",
+            }),
+            from: m.seq,
             through: m.seq,
           }
         : undefined,
+    };
+  }
+  private sessionCapabilities(sid: string): {
+    toolCalls: boolean;
+    toolResults: boolean;
+    branches: boolean;
+  } {
+    const row = this.store.db
+      .prepare("SELECT capabilities FROM sessions WHERE id=?")
+      .get(sid) as { capabilities?: string } | undefined;
+    try {
+      const parsed = row?.capabilities ? JSON.parse(row.capabilities) : {};
+      return {
+        toolCalls: parsed.toolCalls !== false,
+        toolResults: parsed.toolResults !== false,
+        branches: !!parsed.branches,
+      };
+    } catch {
+      return { toolCalls: true, toolResults: true, branches: false };
+    }
+  }
+  private sessionHasToolResults(sid: string): boolean {
+    return this.sessionCapabilities(sid).toolResults;
+  }
+  private turnToolRead(
+    sid: string,
+    m: Message,
+  ):
+    | {
+        command: string;
+        from: number;
+        through: number;
+        toolCount: number;
+        tools: Record<string, number>;
+      }
+    | undefined {
+    if (m.role !== "assistant" || m.injected) return undefined;
+    const caps = this.sessionCapabilities(sid);
+    if (!caps.toolCalls && !caps.toolResults) return undefined;
+    const rows = (
+      m.active
+        ? this.store.db
+            .prepare(
+              "SELECT seq, role, final, injected, tools FROM messages WHERE session_id=? AND active=1 AND seq<=? ORDER BY seq DESC",
+            )
+            .all(sid, m.seq)
+        : this.store.db
+            .prepare(
+              "SELECT seq, role, final, injected, tools FROM messages WHERE session_id=? AND active=0 AND branch=? AND seq<=? ORDER BY seq DESC",
+            )
+            .all(sid, m.branch, m.seq)
+    ) as {
+      seq: number;
+      role: Message["role"];
+      final: number;
+      injected: number;
+      tools: string;
+    }[];
+    let firstTool: number | undefined;
+    let lastTool: number | undefined;
+    let bounded = false;
+    let stoppedAtFinalSeq: number | undefined;
+    const allTools: string[] = [];
+    for (const row of rows) {
+      if (row.injected) continue;
+      if (row.role === "user") {
+        bounded = true;
+        break;
+      }
+      if (row.seq < m.seq && row.role === "assistant" && row.final) {
+        stoppedAtFinalSeq = row.seq;
+        break;
+      }
+      const tools = JSON.parse(row.tools) as string[];
+      if (tools.length > 0) {
+        firstTool = row.seq;
+        if (lastTool === undefined) lastTool = row.seq;
+        allTools.push(...tools);
+      }
+    }
+    if (!bounded && stoppedAtFinalSeq !== undefined) {
+      const earlierUser = m.active
+        ? this.store.db
+            .prepare(
+              "SELECT 1 FROM messages WHERE session_id=? AND active=1 AND role='user' AND injected=0 AND seq<? LIMIT 1",
+            )
+            .get(sid, stoppedAtFinalSeq)
+        : this.store.db
+            .prepare(
+              "SELECT 1 FROM messages WHERE session_id=? AND active=0 AND branch=? AND role='user' AND injected=0 AND seq<? LIMIT 1",
+            )
+            .get(sid, m.branch, stoppedAtFinalSeq);
+      bounded = !!earlierUser;
+    }
+    if (!bounded || firstTool === undefined || lastTool === undefined)
+      return undefined;
+    if (!m.active) {
+      const interleaved = this.store.db
+        .prepare(
+          "SELECT 1 FROM messages WHERE session_id=? AND seq BETWEEN ? AND ? AND (active!=0 OR branch!=?) LIMIT 1",
+        )
+        .get(sid, firstTool, lastTool, m.branch);
+      if (interleaved) return undefined;
+    }
+    return {
+      command: toolReadCommand(sid, firstTool, lastTool, {
+        includeResults: caps.toolResults,
+        branches: m.active ? undefined : "all",
+      }),
+      from: firstTool,
+      through: lastTool,
+      toolCount: allTools.length,
+      tools: countTools(allTools),
     };
   }
   private *messageRows(
@@ -1650,6 +1968,10 @@ From start: sess read ${shellQuote(sid)} --message ${m.seq} --view raw`,
           sid,
           pending.firstSeq,
           m.seq,
+          {
+            includeResults: this.sessionHasToolResults(sid),
+            branches: pending.active ? undefined : "all",
+          },
         );
         pending.endRef = this.store.reference(sid, m.nativeId);
         pending.messageCount++;
@@ -1662,7 +1984,7 @@ From start: sess read ${shellQuote(sid)} --message ${m.seq} --view raw`,
   }
   private async readToolTimeline(
     info: SessionInfo,
-    o: ReadOptions,
+    o: Omit<ReadOptions, "in"> & { in?: Part[] },
     max: number,
     header: string,
   ): Promise<Result> {
@@ -1699,6 +2021,13 @@ From start: sess read ${shellQuote(sid)} --message ${m.seq} --view raw`,
       throw new Error("Message not found");
     const from = o.message ?? message?.seq ?? o.from ?? 1;
     const to = o.message ?? message?.seq ?? o.to;
+    if (o.errorsOnly && !parts.includes("tool_results"))
+      throw new Error(
+        "errorsOnly requires tool_results (use --in tools or --in tool_results)",
+      );
+    const toolFilter = o.tool?.length
+      ? new Set(o.tool.map((name) => name.toLowerCase()))
+      : undefined;
     const signature = hash(
       JSON.stringify([
         sid,
@@ -1710,6 +2039,9 @@ From start: sess read ${shellQuote(sid)} --message ${m.seq} --view raw`,
         o.view,
         o.branches,
         o.role,
+        o.last,
+        o.tool,
+        o.errorsOnly,
       ]),
     );
     const page = o.cursor
@@ -1728,7 +2060,7 @@ From start: sess read ${shellQuote(sid)} --message ${m.seq} --view raw`,
       !Number.isSafeInteger(page.offset) ||
       page.offset < 0
     )
-      throw new Error("Cursor does not match tool timeline");
+      throw new CursorMismatchError("Cursor does not match tool timeline");
     const adapter = await this.adapter(info.source);
     const service = this;
     async function* selected(): AsyncGenerator<RawMessage> {
@@ -1774,69 +2106,324 @@ From start: sess read ${shellQuote(sid)} --message ${m.seq} --view raw`,
         throw new Error("Raw message no longer available");
     }
     const entries: ToolEntry[] = [];
+    const pairedMode =
+      o.view === "tools" &&
+      parts.includes("tool_calls") &&
+      parts.includes("tool_results");
     const lines = [
       header,
       o.view === "raw"
         ? "[tool records · verbatim]"
-        : "[tool preview · clipped; read refs with --view raw for original payloads]",
+        : pairedMode
+          ? "[tool preview · paired call/result · read refs with --view raw for original payloads]"
+          : "[tool preview · read refs with --view raw for original payloads]",
     ];
-    const limit = o.limit ?? 12;
-    let index = 0,
-      remaining = max,
+    const limit =
+      o.limit ??
+      (o.last !== undefined ? Math.min(100, Math.max(12, o.last)) : 12);
+    let remaining = max,
       next: string | undefined;
-    for await (const raw of selected()) {
-      const current = index++;
-      if (current < page.index) continue;
-      if (entries.length >= limit || remaining === 0) {
-        next = this.store.cursor({ sig: signature, index: current, offset: 0 });
-        break;
-      }
-      const offset = current === page.index ? page.offset : 0;
-      const original = o.view === "raw";
-      const chunk = original
-        ? raw.text.slice(offset, offset + remaining)
-        : toolPreview(raw, Math.min(400, remaining));
-      if (original && offset > raw.text.length)
-        throw new Error("Tool record changed; repeat the read");
-      const ref = this.store.reference(
-        sid,
-        raw.nativeId,
-        original ? offset : 0,
-        raw.part,
-      );
-      entries.push({
-        messageNumber: raw.seq,
-        part: raw.part,
-        ref,
-        text: chunk,
-        originalChars: raw.text.length,
-        ...(original
-          ? {
-              raw: {
-                offset,
-                end: offset + chunk.length,
-                remainingChars: raw.text.length - offset - chunk.length,
-              },
-            }
-          : {}),
+    let progressNote = "";
+    if (pairedMode) {
+      const raws: RawMessage[] = [];
+      for await (const raw of selected()) raws.push(raw);
+      const paired = pairToolRecords(raws).filter((unit) => {
+        if (toolFilter) {
+          const name =
+            unit.kind === "pair"
+              ? (toolCallName(unit.call) ?? toolCallName(unit.result))
+              : toolCallName(unit.raw);
+          if (!name || !toolFilter.has(name.toLowerCase())) return false;
+        }
+        if (o.errorsOnly) {
+          if (unit.kind === "pair")
+            return toolResultStatus(unit.result)?.status === "error";
+          if (unit.kind === "result")
+            return toolResultStatus(unit.raw)?.status === "error";
+          return false;
+        }
+        return true;
       });
-      lines.push(
-        `#${raw.seq} ${raw.role} [${raw.part}]${raw.nativeId === reference?.message ? " [anchor]" : ""}\n${chunk}\nref=${ref}`,
-      );
-      remaining = Math.max(0, remaining - chunk.length);
-      if (original && offset + chunk.length < raw.text.length) {
-        next = this.store.cursor({
-          sig: signature,
-          index: current,
-          offset: offset + chunk.length,
+      const totalMatched = paired.length;
+      const units = o.last !== undefined ? paired.slice(-o.last) : paired;
+      let shownUnits = 0;
+      for (let unitIndex = page.index; unitIndex < units.length; unitIndex++) {
+        if (shownUnits >= limit || (shownUnits > 0 && remaining === 0)) {
+          next = this.store.cursor({
+            sig: signature,
+            index: unitIndex,
+            offset: 0,
+          });
+          break;
+        }
+        const unit = units[unitIndex]!;
+        const unitBudget = shownUnits === 0 ? max : remaining;
+        if (unit.kind === "pair") {
+          const callBudget = Math.min(
+            240,
+            Math.max(80, Math.floor(unitBudget * 0.45)),
+          );
+          const resultBudget = Math.min(
+            260,
+            Math.max(80, unitBudget - callBudget),
+          );
+          const callChunk = toolPreview(unit.call, callBudget);
+          const resultChunk = toolPreview(unit.result, resultBudget, {
+            includeStatus: false,
+          });
+          const callRef = this.store.reference(
+            sid,
+            unit.call.nativeId,
+            0,
+            unit.call.part,
+          );
+          const resultRef = this.store.reference(
+            sid,
+            unit.result.nativeId,
+            0,
+            unit.result.part,
+          );
+          const cid = toolCallId(unit.call) ?? toolCallId(unit.result);
+          const name =
+            toolCallName(unit.call) ?? toolCallName(unit.result) ?? "tool";
+          const status = toolResultStatus(unit.result);
+          const statusTag = formatToolStatus(status);
+          const isAnchor =
+            unit.call.nativeId === reference?.message ||
+            unit.result.nativeId === reference?.message;
+          entries.push({
+            messageNumber: unit.call.seq,
+            part: unit.call.part,
+            ref: callRef,
+            text: callChunk,
+            originalChars: unit.call.text.length,
+            ...(cid ? { callId: cid } : {}),
+            toolName: name,
+            pairedRef: resultRef,
+          });
+          entries.push({
+            messageNumber: unit.result.seq,
+            part: unit.result.part,
+            ref: resultRef,
+            text: resultChunk,
+            originalChars: unit.result.text.length,
+            ...(cid ? { callId: cid } : {}),
+            toolName: name,
+            ...(status ? { status: status.status } : {}),
+            ...(status?.exitCode !== undefined
+              ? { exitCode: status.exitCode }
+              : {}),
+            pairedRef: callRef,
+          });
+          const batchTag =
+            unit.batchSize > 1 ? ` [${unit.batchIndex}/${unit.batchSize}]` : "";
+          const block =
+            `#${unit.call.seq}${batchTag} ${name}${statusTag ? ` [${statusTag}]` : ""}${isAnchor ? " [anchor]" : ""}\n` +
+            `  call (ref=${callRef}): ${callChunk}\n` +
+            `  result (ref=${resultRef}): ${resultChunk}`;
+          if (
+            shownUnits > 0 &&
+            callChunk.length + resultChunk.length > remaining
+          ) {
+            entries.splice(entries.length - 2, 2);
+            next = this.store.cursor({
+              sig: signature,
+              index: unitIndex,
+              offset: 0,
+            });
+            break;
+          }
+          lines.push(block);
+          remaining = Math.max(
+            0,
+            remaining - (callChunk.length + resultChunk.length),
+          );
+        } else {
+          const raw = unit.raw;
+          const chunk = toolPreview(raw, Math.min(360, unitBudget), {
+            includeStatus: raw.part !== "tool_results",
+          });
+          if (shownUnits > 0 && chunk.length > remaining) {
+            next = this.store.cursor({
+              sig: signature,
+              index: unitIndex,
+              offset: 0,
+            });
+            break;
+          }
+          const ref = this.store.reference(sid, raw.nativeId, 0, raw.part);
+          const cid = toolCallId(raw);
+          const name = toolCallName(raw);
+          const status = toolResultStatus(raw);
+          const statusTag = formatToolStatus(status);
+          entries.push({
+            messageNumber: raw.seq,
+            part: raw.part,
+            ref,
+            text: chunk,
+            originalChars: raw.text.length,
+            ...(cid ? { callId: cid } : {}),
+            ...(name ? { toolName: name } : {}),
+            ...(status ? { status: status.status } : {}),
+            ...(status?.exitCode !== undefined
+              ? { exitCode: status.exitCode }
+              : {}),
+          });
+          const batchTag =
+            unit.kind === "call" && unit.batchSize > 1
+              ? ` [${unit.batchIndex}/${unit.batchSize}]`
+              : "";
+          lines.push(
+            `#${raw.seq}${batchTag} ${raw.role} [${raw.part}]${statusTag ? ` [${statusTag}]` : ""}${raw.nativeId === reference?.message ? " [anchor]" : ""}\n${chunk}\nref=${ref}`,
+          );
+          remaining = Math.max(0, remaining - chunk.length);
+        }
+        shownUnits++;
+      }
+      if (shownUnits > 0)
+        progressNote = formatProgress(
+          page.index,
+          shownUnits,
+          units.length,
+          totalMatched,
+          o.last !== undefined,
+        );
+    } else {
+      const matchesFilters = (raw: RawMessage) => {
+        if (toolFilter) {
+          const name = toolCallName(raw);
+          if (!name || !toolFilter.has(name.toLowerCase())) return false;
+        }
+        if (o.errorsOnly) {
+          if (raw.part !== "tool_results") return false;
+          return toolResultStatus(raw)?.status === "error";
+        }
+        return true;
+      };
+      let totalMatched: number | undefined;
+      let windowLength: number | undefined;
+      let source: AsyncIterable<RawMessage> | RawMessage[];
+      if (o.last !== undefined) {
+        const matched: RawMessage[] = [];
+        for await (const raw of selected())
+          if (matchesFilters(raw)) matched.push(raw);
+        totalMatched = matched.length;
+        const sliced = matched.slice(-o.last);
+        windowLength = sliced.length;
+        source = sliced;
+      } else if (toolFilter || o.errorsOnly) {
+        const matched: RawMessage[] = [];
+        for await (const raw of selected())
+          if (matchesFilters(raw)) matched.push(raw);
+        totalMatched = matched.length;
+        windowLength = matched.length;
+        source = matched;
+      } else {
+        source = selected();
+      }
+      let index = 0;
+      for await (const raw of source) {
+        const current = index++;
+        if (current < page.index) continue;
+        if (entries.length >= limit || remaining === 0) {
+          next = this.store.cursor({
+            sig: signature,
+            index: current,
+            offset: 0,
+          });
+          break;
+        }
+        const offset = current === page.index ? page.offset : 0;
+        const original = o.view === "raw";
+        const chunk = original
+          ? raw.text.slice(offset, offset + remaining)
+          : toolPreview(raw, Math.min(400, remaining));
+        if (original && offset > raw.text.length)
+          throw new Error("Tool record changed; repeat the read");
+        const ref = this.store.reference(
+          sid,
+          raw.nativeId,
+          original ? offset : 0,
+          raw.part,
+        );
+        const cid = toolCallId(raw);
+        const name = toolCallName(raw);
+        const status = !original ? toolResultStatus(raw) : undefined;
+        const statusTag = formatToolStatus(status);
+        entries.push({
+          messageNumber: raw.seq,
+          part: raw.part,
+          ref,
+          text: chunk,
+          originalChars: raw.text.length,
+          ...(cid ? { callId: cid } : {}),
+          ...(name ? { toolName: name } : {}),
+          ...(status ? { status: status.status } : {}),
+          ...(status?.exitCode !== undefined
+            ? { exitCode: status.exitCode }
+            : {}),
+          ...(original
+            ? {
+                raw: {
+                  offset,
+                  end: offset + chunk.length,
+                  remainingChars: raw.text.length - offset - chunk.length,
+                },
+              }
+            : {}),
         });
         lines.push(
-          `[Record continues; ${raw.text.length - offset - chunk.length} chars remaining]`,
+          `#${raw.seq} ${raw.role} [${raw.part}]${statusTag ? ` [${statusTag}]` : ""}${raw.nativeId === reference?.message ? " [anchor]" : ""}\n${chunk}\nref=${ref}`,
         );
-        break;
+        remaining = Math.max(0, remaining - chunk.length);
+        if (original && offset + chunk.length < raw.text.length) {
+          next = this.store.cursor({
+            sig: signature,
+            index: current,
+            offset: offset + chunk.length,
+          });
+          lines.push(
+            `[Record continues; ${raw.text.length - offset - chunk.length} chars remaining]`,
+          );
+          break;
+        }
       }
+      if (
+        entries.length > 0 &&
+        totalMatched !== undefined &&
+        windowLength !== undefined
+      )
+        progressNote = formatProgress(
+          page.index,
+          entries.length,
+          windowLength,
+          totalMatched,
+          o.last !== undefined,
+        );
     }
     if (!entries.length) lines.push("No matching records in this range.");
+    else {
+      const first = entries[0]!;
+      const last = entries.at(-1)!;
+      lines[0] +=
+        pageRange(
+          first.messageNumber,
+          last.messageNumber,
+          !!(first.raw?.offset || last.raw?.remainingChars),
+          !!next,
+        ) + progressNote;
+      const clipped =
+        entries.find(
+          (entry) =>
+            !entry.raw &&
+            entry.status === "error" &&
+            entry.originalChars > entry.text.length,
+        ) ??
+        entries.find(
+          (entry) => !entry.raw && entry.originalChars > entry.text.length,
+        );
+      if (clipped) lines.push(expand(clipped.ref));
+    }
     return {
       session: sid,
       toolEntries: entries,
@@ -1848,11 +2435,18 @@ From start: sess read ${shellQuote(sid)} --message ${m.seq} --view raw`,
     return this.sourceWarnings(await this.grepResult(o));
   }
   private async grepResult(o: GrepOptions): Promise<Result> {
-    o = parseParameters(grepParameters, o);
+    const parsedOptions = parseParameters(grepParameters, o);
+    o = parsedOptions;
+    if (
+      o.to !== undefined &&
+      (!Number.isSafeInteger(o.to) || o.to < (o.from ?? 1))
+    )
+      throw new Error("to must be a message number at or after from");
+    const match = o.match ?? "regex";
     const not = validateExclusions(o.not ?? []);
     const sid = await this.resolveFresh(o.session, o.refresh !== false);
     const info = this.store.getInfo(sid)!;
-    const parts = o.in ?? ["dialogue"];
+    const parts: Part[] = parsedOptions.in ?? ["dialogue"];
     const max = o.maxChars ?? 8000,
       limit = o.limit ?? 12;
     const context = o.context ?? 1;
@@ -1860,12 +2454,14 @@ From start: sess read ${shellQuote(sid)} --message ${m.seq} --view raw`,
       JSON.stringify([
         sid,
         o.pattern,
-        o.match,
+        match,
         o.ignoreCase,
         parts,
         context,
         o.branches,
         o.role,
+        o.from,
+        o.to,
         not,
         "grep-windows-v1",
       ]),
@@ -1878,7 +2474,7 @@ From start: sess read ${shellQuote(sid)} --message ${m.seq} --view raw`,
       !Number.isSafeInteger(page.offset) ||
       page.offset < 0
     )
-      throw new Error("Cursor does not match search");
+      throw new CursorMismatchError("Cursor does not match search");
     const pattern = o.ignoreCase ? o.pattern.toLowerCase() : o.pattern;
     const matches = (line: string) =>
       o.ignoreCase
@@ -1890,17 +2486,20 @@ From start: sess read ${shellQuote(sid)} --message ${m.seq} --view raw`,
       next: string | undefined;
     const out: string[] = [];
     const hits: GrepHit[] = [];
+    let windowRef: string | undefined;
     const raw = parts.some((p) => p !== "dialogue");
     const adapter = raw ? await this.adapter(info.source) : undefined;
     const stream = adapter
       ? adapter.raw(info, parts)
-      : this.dialogueRows(sid, o.branches);
+      : this.dialogueRows(sid, o.branches, o.from, o.to);
     const matcher =
-      o.match === "regex"
+      match === "regex"
         ? new RegexMatcher(o.pattern, !!o.ignoreCase)
         : undefined;
     try {
       for await (const m of stream) {
+        if (o.from !== undefined && m.seq < o.from) continue;
+        if (o.to !== undefined && m.seq > o.to) continue;
         const indexed = raw
           ? (this.store.message(sid, m.nativeId) ??
             this.store
@@ -1940,12 +2539,14 @@ From start: sess read ${shellQuote(sid)} --message ${m.seq} --view raw`,
             m.part,
           );
           const hitLines = window.hits.map((i) => i + 1);
-          const line = `#${m.seq} ${m.role} [${m.part}] hit line${hitLines.length > 1 ? "s" : ""} ${clipWithCount(hitLines.join(","), 160)} · context ${window.start + 1}-${window.end + 1}\n${excerpt}\nref=${reference}`;
+          const line = `#${m.seq} ${m.role} [${m.part}] hit line${hitLines.length > 1 ? "s" : ""} ${clipWithCount(hitLines.join(","), 160)} · context ${window.start + 1}-${window.end + 1}\n${excerpt}\nref=${reference}${contextPreview.omittedChars ? expand(reference) : ""}`;
           if (count >= limit || (count > 0 && length + line.length > max)) {
             next = this.store.cursor({ sig: signature, offset: ordinal - 1 });
             break;
           }
           out.push(line);
+          if (window.start > 0 || window.end < lines.length - 1)
+            windowRef ??= reference;
           hits.push({
             messageNumber: m.seq,
             role: m.role,
@@ -1968,9 +2569,41 @@ From start: sess read ${shellQuote(sid)} --message ${m.seq} --view raw`,
     } finally {
       await matcher?.close();
     }
-    if (!out.length) out.push("No matches.");
+    if (!out.length) {
+      if (!raw && !o.role) {
+        const expandSearch = [
+          "sess",
+          "grep",
+          sid,
+          o.pattern,
+          ...(match === "literal" ? ["-F"] : []),
+          ...(o.ignoreCase ? ["-i"] : []),
+          ...(o.from !== undefined ? ["--from", String(o.from)] : []),
+          ...(o.to !== undefined ? ["--to", String(o.to)] : []),
+          ...(o.branches === "all" ? ["--branches", "all"] : []),
+          "--in",
+          "all",
+        ]
+          .map(shellQuote)
+          .join(" ");
+        out.push(
+          `No matches in indexed dialogue.\nSearch tool payloads too: ${expandSearch}`,
+        );
+      } else {
+        out.push("No matches.");
+      }
+    }
+    if (windowRef && !hits.some((hit) => hit.omittedChars))
+      out.push(expand(windowRef).trim());
+    const call = hits.find((hit) => hit.part === "tool_calls");
+    if (call)
+      out.push(`Nearby calls: sess read --ref ${call.ref} --view tools -C 3`);
+    const rangeTag =
+      o.from !== undefined || o.to !== undefined
+        ? ` (#${o.from ?? 1}–${o.to !== undefined ? `#${o.to}` : "end"})`
+        : "";
     return {
-      text: `[${sid}] · searched ${parts.join(",")} ${raw ? "source payloads" : "indexed dialogue"}\n${out.join("\n\n")}${parts.includes("tool_calls") && hits.length ? "\n\nNearby calls: sess read --ref '<hit ref>' --view tools -C 3" : ""}`,
+      text: `[${sid}] · searched ${parts.join(",")} ${raw ? "source payloads" : "indexed dialogue"}${rangeTag}\n${out.join("\n\n")}`,
       nextCursor: next,
       session: sid,
       matches: hits,
@@ -1980,8 +2613,13 @@ From start: sess read ${shellQuote(sid)} --message ${m.seq} --view raw`,
       },
     };
   }
-  private async *dialogueRows(sid: string, branches?: "active" | "all") {
-    let after = 0;
+  private async *dialogueRows(
+    sid: string,
+    branches?: "active" | "all",
+    from?: number,
+    to?: number,
+  ) {
+    let after = Math.max(0, (from ?? 1) - 1);
     while (true) {
       const messages = this.store.messages(sid, {
         after,
@@ -1989,8 +2627,10 @@ From start: sess read ${shellQuote(sid)} --message ${m.seq} --view raw`,
         branches,
       });
       if (!messages.length) return;
-      for (const m of messages)
+      for (const m of messages) {
+        if (to !== undefined && m.seq > to) return;
         if (!m.injected) yield { ...m, part: "dialogue" as const };
+      }
       after = messages[messages.length - 1].seq;
     }
   }
@@ -2205,19 +2845,152 @@ function validateExclusions(terms: string[]): string[] {
     );
   return [...new Set(terms.map((t) => t.toLowerCase()))];
 }
-function shellQuote(value: string): string {
-  return /^[a-zA-Z0-9_./:@=-]+$/.test(value)
-    ? value
-    : "'" + value.replace(/'/g, "'\"'\"'") + "'";
+function expand(ref: string): string {
+  return `\nExpand: sess read --ref ${shellQuote(ref)} --view raw`;
+}
+type ToolDisplayUnit =
+  | {
+      kind: "pair";
+      call: RawMessage;
+      result: RawMessage;
+      batchIndex: number;
+      batchSize: number;
+    }
+  | { kind: "call"; raw: RawMessage; batchIndex: number; batchSize: number }
+  | { kind: "result" | "other"; raw: RawMessage };
+
+function pairToolRecords(raws: RawMessage[]): ToolDisplayUnit[] {
+  const callsBySeq = new Map<number, number>();
+  const unidentifiedCallsBySeq = new Map<number, number>();
+  const unidentifiedResultsBySeq = new Map<number, number[]>();
+  const resultsByCallId = new Map<string, number[]>();
+  for (let i = 0; i < raws.length; i++) {
+    const raw = raws[i]!;
+    const cid = toolCallId(raw);
+    if (raw.part === "tool_calls") {
+      callsBySeq.set(raw.seq, (callsBySeq.get(raw.seq) ?? 0) + 1);
+      if (!cid)
+        unidentifiedCallsBySeq.set(
+          raw.seq,
+          (unidentifiedCallsBySeq.get(raw.seq) ?? 0) + 1,
+        );
+    } else if (raw.part === "tool_results") {
+      if (cid) {
+        const list = resultsByCallId.get(cid) ?? [];
+        list.push(i);
+        resultsByCallId.set(cid, list);
+      } else {
+        const list = unidentifiedResultsBySeq.get(raw.seq) ?? [];
+        list.push(i);
+        unidentifiedResultsBySeq.set(raw.seq, list);
+      }
+    }
+  }
+  const consumed = new Set<number>();
+  const seenCallsBySeq = new Map<number, number>();
+  const units: ToolDisplayUnit[] = [];
+  for (let i = 0; i < raws.length; i++) {
+    if (consumed.has(i)) continue;
+    const raw = raws[i]!;
+    if (raw.part === "tool_calls") {
+      const batchIndex = (seenCallsBySeq.get(raw.seq) ?? 0) + 1;
+      seenCallsBySeq.set(raw.seq, batchIndex);
+      const batchSize = callsBySeq.get(raw.seq) ?? 1;
+      const cid = toolCallId(raw);
+      let match: number | undefined;
+      if (cid) {
+        match = resultsByCallId
+          .get(cid)
+          ?.find(
+            (j) => !consumed.has(j) && (j > i || raws[j]!.seq === raw.seq),
+          );
+      } else if (
+        unidentifiedCallsBySeq.get(raw.seq) === 1 &&
+        unidentifiedResultsBySeq.get(raw.seq)?.length === 1
+      ) {
+        const candidate = unidentifiedResultsBySeq.get(raw.seq)![0]!;
+        if (!consumed.has(candidate)) match = candidate;
+      }
+      if (match !== undefined) {
+        consumed.add(match);
+        units.push({
+          kind: "pair",
+          call: raw,
+          result: raws[match]!,
+          batchIndex,
+          batchSize,
+        });
+      } else {
+        units.push({ kind: "call", raw, batchIndex, batchSize });
+      }
+    } else if (raw.part === "tool_results") {
+      units.push({ kind: "result", raw });
+    } else {
+      units.push({ kind: "other", raw });
+    }
+  }
+  return units;
+}
+
+function formatProgress(
+  startIndex: number,
+  shown: number,
+  windowLength: number,
+  totalMatched: number,
+  isLast: boolean,
+): string {
+  const start = startIndex + 1;
+  const end = startIndex + shown;
+  const span = start === end ? `${start}` : `${start}-${end}`;
+  if (isLast && totalMatched > windowLength) {
+    return shown < windowLength || startIndex > 0
+      ? ` (${span} of last ${windowLength}/${totalMatched})`
+      : ` (last ${windowLength}/${totalMatched})`;
+  }
+  if (shown < totalMatched || startIndex > 0)
+    return ` (${span}/${totalMatched})`;
+  return "";
+}
+function pageRange(
+  first: number,
+  last: number,
+  partial: boolean,
+  more = false,
+): string {
+  return `Page: #${first}${first === last ? "" : `–#${last}; may have gaps`}${partial ? " · partial" : ""}${more ? " · more" : ""}`;
 }
 function countTools(tools: string[]): Record<string, number> {
   const counts: Record<string, number> = Object.create(null);
   for (const tool of tools) counts[tool] = (counts[tool] ?? 0) + 1;
   return counts;
 }
+function turnToolsBlock(turnTools: {
+  command: string;
+  toolCount?: number;
+  tools?: Record<string, number>;
+}): string {
+  if (!turnTools.toolCount || !turnTools.tools)
+    return `Tools: ${turnTools.command}`;
+  const summary = clipWithCount(
+    Object.entries(turnTools.tools)
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([tool, n]) => `${tool}×${n}`)
+      .join(", "),
+    160,
+  );
+  return `Turn tools: ${turnTools.toolCount} ${turnTools.toolCount === 1 ? "call" : "calls"} (${summary})\nTools: ${turnTools.command}`;
+}
 function toolReadHint(item: TimelineItem): string {
   return item.toolRead ? `Tools: ${item.toolRead.command}` : "";
 }
-function toolReadCommand(sid: string, from: number, to: number): string {
-  return `sess read ${shellQuote(sid)} --from ${from} --to ${to} --view tools --in tool_calls,tool_results`;
+function toolReadCommand(
+  sid: string,
+  from: number,
+  to: number,
+  options: { includeResults?: boolean; branches?: "all" } = {},
+): string {
+  const parts =
+    options.includeResults === false ? "tool_calls" : "tool_calls,tool_results";
+  const branchFlag = options.branches === "all" ? " --branches all" : "";
+  return `sess read ${shellQuote(sid)} --from ${from} --to ${to} --view tools --in ${parts}${branchFlag}`;
 }
