@@ -1,0 +1,34 @@
+{
+  "zones": {
+    "adapters": {
+      "label": "适配器 (src/adapters)",
+      "root": "src/adapters",
+      "extensions": [".ts"],
+      "maxTotalLines": 2500,
+      "maxFileLines": 600,
+      "maxAssetBytes": 65536
+    },
+    "core": {
+      "label": "核心 (src/*)",
+      "root": "src",
+      "excludeDirs": ["adapters", "tui"],
+      "extensions": [".ts"],
+      "maxTotalLines": 6800,
+      "maxFileLines": 800
+    },
+    "ui": {
+      "label": "UI (src/tui)",
+      "root": "src/tui",
+      "extensions": [".ts"],
+      "maxTotalLines": 2450,
+      "maxFileLines": 850
+    },
+    "test": {
+      "label": "测试 (test)",
+      "root": "test",
+      "extensions": [".ts", ".mjs", ".js"],
+      "maxTotalLines": 8500,
+      "maxFileLines": 750
+    }
+  }
+}

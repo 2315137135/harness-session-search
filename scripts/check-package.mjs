@@ -64,7 +64,7 @@ if (!process.argv[2]) {
   for (const path of paths)
     assert.match(
       path,
-      /^(?:bin\/sess|dist\/(?:src\/.*\.js|package\.json)|skills\/sess(?:-dict)?\/.*\.md|docs\/(?:tui-design|releasing)\.md|(?:README\.md|LICENSE|THIRD_PARTY_NOTICES\.md|package\.json))$/,
+      /^(?:bin\/sess|dist\/(?:src\/.*\.(?:js|json)|package\.json)|skills\/sess(?:-dict)?\/.*\.md|docs\/(?:tui-design|releasing)\.md|(?:README\.md|LICENSE|THIRD_PARTY_NOTICES\.md|package\.json))$/,
       `Unexpected package file: ${path}`,
     );
   console.log(

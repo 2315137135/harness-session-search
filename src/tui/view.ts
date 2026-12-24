@@ -1,20 +1,11 @@
-import {
-  Markdown,
-  truncateToWidth,
-  visibleWidth,
-  sliceByColumn,
-  type Component,
-  type MarkdownTheme,
-} from "@earendil-works/pi-tui";
-import type { TimelineItem, SessionMetadata } from "../service.js";
+import * as pt from "@earendil-works/pi-tui";
+import type { SessionMetadata } from "../service.js";
 import type { PreviewItem, SessionRow } from "./protocol.js";
 
-const color = (code: string) => (text: string) =>
-  process.env.NO_COLOR !== undefined ? text : `\x1b[${code}m${text}\x1b[0m`;
-const background = (code: string) => (text: string) =>
-  process.env.NO_COLOR !== undefined
-    ? text
-    : color(code)(text.replace(/\x1b\[(?:0|49)?m/g, `$&\x1b[${code}m`));
+const color = (c: string) => (t: string) =>
+  process.env.NO_COLOR !== undefined ? t : `\x1b[${c}m${t}\x1b[0m`;
+const bg = (c: string) => (t: string) =>
+  process.env.NO_COLOR !== undefined ? t : color(c)(t.replace(/\x1b\[(?:0|49)?m/g, `$&\x1b[${c}m`));
 export const ink = {
   accent: color("38;5;174"),
   border: color("38;5;250"),
@@ -23,84 +14,60 @@ export const ink = {
   faint: color("38;5;238"),
   title: color("1;38;5;255"),
   selected: color("48;5;236;38;5;255"),
-  sessionSelected: color("48;2;68;43;48;38;5;252"),
-  userMessage: background("48;2;35;44;54"),
+  sessionSelected: bg("48;2;68;43;48;38;5;252"),
+  userMessage: bg("48;2;35;44;54"),
   blue: color("38;5;110"),
   green: color("38;5;65"),
-  warning: color("38;5;215"),
   bold: color("1"),
 };
-export function safe(text: string): string {
-  return text
-    .replace(
-      /\x1b(?:\][\s\S]*?(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[()][A-Z0-9]|.)/g,
-      "",
-    )
-    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
-}
-export const oneLine = (text: string) => safe(text).replace(/[\r\n\t]/g, " ");
-export function fit(text: string, width: number): string {
-  const clipped = truncateToWidth(text, Math.max(0, width));
-  return clipped + " ".repeat(Math.max(0, width - visibleWidth(clipped)));
-}
-export function component(
-  render: (width: number) => readonly string[],
-): Component {
-  return { render, invalidate() {} };
-}
-export const shortcut = (key: string, label: string) =>
-  `${label ? `${ink.muted(label)} ` : ""}${ink.muted("[")}${ink.accent(key)}${ink.muted("]")}`;
-
-export const filterValue = (label: string) =>
-  `${ink.border("[")}${ink.blue(label)}${ink.border("]")}`;
-
+const timeFmt = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit" });
+const dateFmt = new Intl.DateTimeFormat("zh-CN", { month: "2-digit", day: "2-digit" });
+const ANSI = /\x1b(?:\][\s\S]*?(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[()][A-Z0-9]|.)/g;
+export const safe = (t: string) =>
+  t.replace(ANSI, "").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+export const oneLine = (t: string) => safe(t).replace(/[\r\n\t]/g, " ");
+export const fit = (t: string, w: number) => {
+  const c = pt.truncateToWidth(t, Math.max(0, w));
+  return c + " ".repeat(Math.max(0, w - pt.visibleWidth(c)));
+};
+export const component = (render: (w: number) => readonly string[]): pt.Component => ({
+  render,
+  invalidate() {},
+});
+export const shortcut = (k: string, l: string) =>
+  `${l ? `${ink.muted(l)} ` : ""}${ink.muted("[")}${ink.accent(k)}${ink.muted("]")}`;
+export const filterValue = (l: string) => `${ink.border("[")}${ink.blue(l)}${ink.border("]")}`;
 export function paneEdge(
-  width: number,
+  w: number,
   label = "",
   bottom = false,
   ends: { left?: string; right?: string } = {},
 ): string {
-  if (width < 2) return ink.border("─".repeat(Math.max(0, width)));
-  const left = ends.left ?? (bottom ? "╰" : "╭");
-  const right = ends.right ?? (bottom ? "╯" : "╮");
-  const inner = Math.max(0, width - visibleWidth(left) - visibleWidth(right));
-  const text = truncateToWidth(label ? `─ ${label} ` : "", inner, "");
-  return (
-    ink.border(left) +
-    text +
-    ink.border("─".repeat(Math.max(0, inner - visibleWidth(text))) + right)
-  );
+  if (w < 2) return ink.border("─".repeat(Math.max(0, w)));
+  const l = ends.left ?? (bottom ? "╰" : "╭");
+  const r = ends.right ?? (bottom ? "╯" : "╮");
+  const inner = Math.max(0, w - pt.visibleWidth(l) - pt.visibleWidth(r));
+  const t = pt.truncateToWidth(label ? `─ ${label} ` : "", inner, "");
+  return ink.border(l) + t + ink.border("─".repeat(Math.max(0, inner - pt.visibleWidth(t))) + r);
 }
 export function relativeTime(at: number): string {
-  const days = Math.floor((Date.now() - at) / 86_400_000);
-  if (days < 1)
-    return new Date(at).toLocaleTimeString("zh-CN", {
-      hour: "2-digit",
-      minute: "2-digit",
-    });
-  if (days < 2) return "昨天";
-  if (days < 7) return `${days} 天前`;
-  return new Date(at).toLocaleDateString("zh-CN", {
-    month: "2-digit",
-    day: "2-digit",
-  });
+  const d = Math.floor((Date.now() - at) / 86_400_000);
+  return d < 1 ? timeFmt.format(at) : d < 2 ? "昨天" : d < 7 ? `${d} 天前` : dateFmt.format(at);
 }
-export function shortPath(path: string): string {
-  const home = process.env.HOME;
-  return oneLine(
-    home && (path === home || path.startsWith(home + "/"))
-      ? "~" + path.slice(home.length)
-      : path,
-  );
+export function shortPath(p: string): string {
+  const h = process.env.HOME;
+  return oneLine(h && (p === h || p.startsWith(`${h}/`)) ? `~${p.slice(h.length)}` : p);
 }
-export function pathLabel(path: string, width: number): string {
-  const text = shortPath(path);
-  const total = visibleWidth(text);
-  if (total <= width) return text;
-  if (width < 5) return truncateToWidth(text, width);
-  return "…" + sliceByColumn(text, total - width + 1, width - 1);
+export function pathLabel(p: string, w: number): string {
+  const t = shortPath(p);
+  const n = pt.visibleWidth(t);
+  return n <= w
+    ? t
+    : w < 5
+      ? pt.truncateToWidth(t, w)
+      : `…${pt.sliceByColumn(t, n - w + 1, w - 1)}`;
 }
-export const markdownTheme: MarkdownTheme = {
+export const markdownTheme: pt.MarkdownTheme = {
   heading: ink.title,
   link: ink.text,
   linkUrl: ink.muted,
@@ -116,206 +83,180 @@ export const markdownTheme: MarkdownTheme = {
   strikethrough: color("9"),
   underline: color("4"),
 };
-
-export function rowLines(
-  row: SessionRow,
-  selected: boolean,
-  width: number,
-): string[] {
+const rowCache = new Map<string, string[]>();
+let rowMin = 0;
+export function rowLines(row: SessionRow, sel: boolean, w: number): string[] {
+  const min = Math.floor(Date.now() / 60_000);
+  if (min !== rowMin || rowCache.size > 128) rowCache.clear();
+  rowMin = min;
+  const key = `${row.sessionId}\0${row.updatedAt}\0${row.title}\0${row.cwd}\0${row.agent ?? ""}\0${sel}\0${w}\0${process.env.NO_COLOR !== undefined}`;
+  const hit = rowCache.get(key);
+  if (hit) return hit;
   const title = ` ${ink.blue(row.sessionId.split(":")[0])} ${row.agent ? `[${row.agent}] ` : ""}${oneLine(row.title) || "未命名会话"}`;
   const time = ` · ${relativeTime(row.updatedAt)}`;
-  const meta = ` ${pathLabel(row.cwd, Math.max(0, width - 1 - visibleWidth(time)))}${time}`;
-  return [
-    selected
-      ? ink.sessionSelected(
-          fit(title, width).replaceAll(
-            "\x1b[0m",
-            "\x1b[0m\x1b[48;2;68;43;48;38;5;252m",
-          ),
-        )
-      : ink.text(fit(title, width)),
-    selected
-      ? ink.sessionSelected(fit(meta, width))
-      : ink.muted(fit(meta, width)),
+  const meta = ` ${pathLabel(row.cwd, Math.max(0, w - 1 - pt.visibleWidth(time)))}${time}`;
+  const lines = [
+    (sel ? ink.sessionSelected : ink.text)(fit(title, w)),
+    (sel ? ink.sessionSelected : ink.muted)(fit(meta, w)),
   ];
+  rowCache.set(key, lines);
+  return lines;
 }
-
-export class Timeline implements Component {
-  handleMouse?: Component["handleMouse"];
-  private items: {
-    seq: number;
-    lastSeq: number;
-    title: string;
-    markdown: Markdown;
-    text: string;
-    role: TimelineItem["role"];
-    omittedBefore?: number;
-    userPrompt?: PreviewItem["userPrompt"];
-    raw?: TimelineItem["raw"];
-  }[] = [];
-  private positions: { seq: number; lastSeq: number; line: number }[] = [];
+type Pos = { seq: number; lastSeq: number; line: number };
+type Entry = PreviewItem & { seq: number; title: string; md: pt.Markdown };
+export class Timeline implements pt.Component {
+  handleMouse?: pt.Component["handleMouse"];
+  private items: Entry[] = [];
+  private positions: Pos[] = [];
+  private ver = 0;
+  private cache?: { key: string; lines: string[]; positions: Pos[] };
   notice = "选择一个会话，查看预览";
-  hitSeq?: number;
   compact = false;
-  set(
-    items: PreviewItem[],
-    placement: "replace" | "append" | "prepend" = "replace",
-  ) {
-    const rows = items
-      .filter(
-        (item) =>
-          !item.injected &&
-          (item.kind === "tools" ||
-            item.role === "user" ||
-            item.role === "assistant"),
-      )
-      .map((item) => ({
-        text: item.kind === "tools" ? "" : safe(item.text),
-        role: item.role,
-        omittedBefore: item.omittedBefore,
-        userPrompt: item.userPrompt,
-        raw: item.raw,
-        seq: item.firstSeq,
-        lastSeq: item.lastSeq,
-        title:
-          item.kind === "tools"
-            ? `#${item.firstSeq}～#${item.lastSeq}  工具 ×${item.toolCount}  ${Object.entries(
-                item.tools,
-              )
-                .map(([name, count]) => `${oneLine(name)} ×${count}`)
-                .join(" · ")}`
-            : `#${item.firstSeq}  ${ink.blue(item.role === "user" ? "你" : "助手")}${item.final ? " · 最终回复" : ""}${item.toolCount ? ` · 工具 ×${item.toolCount}（折叠）` : ""}`,
-        markdown: new Markdown(
-          item.kind === "tools" ? "" : safe(item.text),
-          1,
-          0,
-          markdownTheme,
-        ),
-      }));
-    if (
-      placement === "append" &&
-      this.items.length &&
-      rows.length &&
-      this.items.at(-1)!.seq === rows[0].seq
-    ) {
-      const previous = this.items.at(-1)!;
-      const continuation = rows.shift()!;
-      previous.text += continuation.text;
-      previous.raw = continuation.raw;
-      previous.markdown = new Markdown(previous.text, 1, 0, markdownTheme);
+  set(items: PreviewItem[], mode: "replace" | "append" | "prepend" = "replace") {
+    const rows: Entry[] = [];
+    for (const i of items) {
+      if (i.injected || (i.kind !== "tools" && i.role !== "user" && i.role !== "assistant"))
+        continue;
+      const text = i.kind === "tools" ? "" : safe(i.text);
+      const tList = Object.entries(i.tools)
+        .map(([n, c]) => `${oneLine(n)} ×${c}`)
+        .join(" · ");
+      const who = ink.blue(i.role === "user" ? "你" : "助手");
+      const title =
+        i.kind === "tools"
+          ? `#${i.firstSeq}～#${i.lastSeq}  工具 ×${i.toolCount}  ${tList}`
+          : `#${i.firstSeq}  ${who}${i.final ? " · 最终回复" : ""}${i.toolCount ? ` · 工具 ×${i.toolCount}（折叠）` : ""}`;
+      rows.push({
+        ...i,
+        text,
+        seq: i.firstSeq,
+        title,
+        md: new pt.Markdown(text, 1, 0, markdownTheme),
+      });
     }
-    this.items =
-      placement === "append"
+    const last = this.items.at(-1);
+    if (mode === "append" && last && rows.length && last.seq === rows[0].seq) {
+      const c = rows.shift()!;
+      last.text += c.text;
+      last.raw = c.raw;
+      last.md = new pt.Markdown(last.text, 1, 0, markdownTheme);
+    }
+    const next =
+      mode === "append"
         ? [...this.items, ...rows].slice(-96)
-        : placement === "prepend"
+        : mode === "prepend"
           ? [...rows, ...this.items].slice(0, 96)
           : rows;
-    this.notice = this.items.length ? "" : "这个范围没有可展示的消息";
+    this.items = next;
+    this.notice = next.length ? "" : "这个范围没有可展示的消息";
+    this.ver++;
+    this.cache = undefined;
   }
   placeholder(text: string) {
     this.items = [];
     this.positions = [];
     this.notice = text;
+    this.ver++;
+    this.cache = undefined;
   }
   anchor(top: number) {
-    const item = [...this.positions].reverse().find((item) => item.line <= top);
-    return item ? { seq: item.seq, offset: top - item.line } : undefined;
+    for (let i = this.positions.length - 1; i >= 0; i--) {
+      const p = this.positions[i];
+      if (p.line <= top) return { seq: p.seq, offset: top - p.line };
+    }
+    return undefined;
   }
   promptAt(top: number) {
     const seq = this.anchor(top)?.seq;
-    return this.items.find((item) => item.seq === seq)?.userPrompt;
+    return this.items.find((i) => i.seq === seq)?.userPrompt;
   }
-  lineFor(seq: number): number {
-    return this.positions.find((item) => item.lastSeq >= seq)?.line ?? 0;
+  lineFor(seq: number) {
+    return this.positions.find((p) => p.lastSeq >= seq)?.line ?? 0;
   }
-  get firstSeq(): number {
+  get firstSeq() {
     return this.items[0]?.seq ?? 1;
   }
-  get lastSeq(): number {
+  get lastSeq() {
     return this.items.at(-1)?.lastSeq ?? 1;
   }
-  render(width: number): string[] {
-    this.positions = [];
-    if (!this.items.length)
-      return ["", ink.muted(truncateToWidth(`  ${this.notice}`, width))];
-    const lines: string[] = [];
+  render(w: number): string[] {
+    const key = `${this.ver}:${w}:${this.compact}:${process.env.NO_COLOR !== undefined}`;
+    if (this.cache?.key === key) {
+      this.positions = this.cache.positions;
+      return this.cache.lines;
+    }
+    const pos: Pos[] = [];
+    const lines = this.items.length
+      ? []
+      : ["", ink.muted(pt.truncateToWidth(`  ${this.notice}`, w))];
     for (const item of this.items) {
-      if (this.positions.length) {
-        lines.push(
-          this.compact && item.omittedBefore
-            ? truncateToWidth(
-                ` ${ink.muted("⋯ 省略 ")}${ink.green(String(item.omittedBefore))}${ink.muted(" 条消息")}`,
-                width,
-              )
-            : "",
-        );
+      if (pos.length) {
+        const n = this.compact ? item.omittedBefore : 0;
+        const msg = n
+          ? ` ${ink.muted("⋯ 省略 ")}${ink.green(String(n))}${ink.muted(" 条消息")}`
+          : "";
+        lines.push(msg ? pt.truncateToWidth(msg, w) : "");
       }
-      this.positions.push({
-        seq: item.seq,
-        lastSeq: item.lastSeq,
-        line: lines.length,
-      });
+      const start = lines.length;
+      pos.push({ seq: item.seq, lastSeq: item.lastSeq, line: start });
       if (item.role === "user") lines.push("");
-      const hit =
-        this.hitSeq !== undefined &&
-        this.hitSeq >= item.seq &&
-        this.hitSeq <= item.lastSeq;
-      lines.push(
-        truncateToWidth(
-          ` ${ink.text(item.title)}${hit ? ink.accent(" · 命中") : ""}`,
-          width,
-        ),
-      );
+      lines.push(pt.truncateToWidth(` ${ink.text(item.title)}`, w));
       if (item.text) {
-        const body = item.markdown.render(width);
-        const shorten = this.compact && item.role === "user";
-        lines.push(...(shorten ? body.slice(0, 6) : body));
-        if (shorten && body.length > 6)
-          lines.push(ink.muted(`  …省略 ${body.length - 6} 行`));
+        const body = item.md.render(w);
+        const cut = this.compact && item.role === "user";
+        lines.push(...(cut ? body.slice(0, 6) : body));
+        if (cut && body.length > 6) lines.push(ink.muted(`  …省略 ${body.length - 6} 行`));
       }
       if (item.raw?.remainingChars)
-        lines.push(
-          ink.muted(`  还有 ${item.raw.remainingChars} 字符，向右继续`),
-        );
-      if (item.role === "user") lines.push("");
+        lines.push(ink.muted(`  还有 ${item.raw.remainingChars} 字符，向右继续`));
       if (item.role === "user") {
-        for (let i = this.positions.at(-1)!.line; i < lines.length; i++)
-          lines[i] = ink.userMessage(fit(lines[i], width));
+        lines.push("");
+        for (let i = start; i < lines.length; i++) lines[i] = ink.userMessage(fit(lines[i], w));
       }
     }
+    this.positions = pos;
+    this.cache = { key, lines, positions: pos };
     return lines;
   }
   invalidate() {
-    for (const item of this.items) item.markdown.invalidate();
+    for (const item of this.items) item.md.invalidate();
+    this.ver++;
+    this.cache = undefined;
   }
 }
-
 export function metadataText(info: SessionMetadata): string {
-  return [
+  const at = (ts?: number | null) => (ts ? new Date(ts).toLocaleString("zh-CN") : "未知");
+  const s = info.source === "antigravity" ? info.native.surface : undefined;
+  const surf = s === "app" ? "App" : s === "cli" ? "CLI" : s ? String(s) : "";
+  const avail =
+    info.sourceAvailable === false ? "不可用" : info.sourceAvailable ? "可读" : "未验证";
+  const br = info.branches
+    .map((b) => `${b.branch}${b.active ? "（活动）" : ""} ×${b.messages}`)
+    .join("，");
+  const cmd = info.resume
+    ? `\`\`\`sh\n${info.resume.command}\n\`\`\``
+    : (info.resumeUnavailableReason ?? "来源不可用，无法恢复");
+  const out = [
     "## 会话元信息",
     `**标题**  ${oneLine(info.title)}`,
     `**来源**  ${info.source}`,
-    ...(info.agent ? [`**代理**  ${info.agent}`] : []),
-    ...(info.source === "antigravity" && info.native.surface
-      ? [
-          `**界面**  ${info.native.surface === "app" ? "App" : info.native.surface === "cli" ? "CLI" : info.native.surface}`,
-        ]
-      : []),
+    info.agent && `**代理**  ${info.agent}`,
+    surf && `**界面**  ${surf}`,
     `**会话 ID**  ${info.sessionId}`,
     `**原生 ID**  ${info.nativeId}`,
     `**工作目录**  ${info.cwd}`,
     `**源文件**  ${info.sourceFile ?? info.locator}`,
-    `**来源状态**  ${info.sourceAvailable === false ? "不可用" : info.sourceAvailable ? "可读" : "未验证"}`,
-    `**创建**  ${new Date(info.createdAt).toLocaleString("zh-CN")}`,
-    `**更新**  ${new Date(info.updatedAt).toLocaleString("zh-CN")}`,
-    `**索引**  ${info.indexedAt ? new Date(info.indexedAt).toLocaleString("zh-CN") : "未知"}`,
+    `**来源状态**  ${avail}`,
+    `**创建**  ${at(info.createdAt)}`,
+    `**更新**  ${at(info.updatedAt)}`,
+    `**索引**  ${at(info.indexedAt)}`,
     `**规模**  ${info.size.messages} 条消息 · ${info.size.chars.toLocaleString()} 字符`,
-    `**分支**  ${info.branches.map((branch) => `${branch.branch}${branch.active ? "（活动）" : ""} ×${branch.messages}`).join("，")}`,
+    `**分支**  ${br}`,
     "## 恢复命令",
-    info.resume
-      ? "```sh\n" + info.resume.command + "\n```"
-      : (info.resumeUnavailableReason ?? "来源不可用，无法恢复"),
-  ]
+    cmd,
+  ];
+  return out
+    .filter((x): x is string => !!x)
     .map(safe)
     .join("\n\n");
 }

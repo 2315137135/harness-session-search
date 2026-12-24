@@ -1,15 +1,12 @@
 import { Worker } from "node:worker_threads";
 import type { Config } from "../config.js";
 import type { Result } from "../service.js";
-import type { Request, Response, Query } from "./protocol.js";
+import type { Query, Response, RpcRequest } from "./protocol.js";
 
 export class TuiClient {
   private worker: Worker;
   private serial = 0;
-  private waiters = new Map<
-    number,
-    { resolve: (result: Result) => void; reject: (error: Error) => void }
-  >();
+  private waiters = new Map<number, { resolve: (r: Result) => void; reject: (e: Error) => void }>();
   private stopped = false;
   private ended = false;
   private closeTask?: Promise<void>;
@@ -19,10 +16,7 @@ export class TuiClient {
   onError?: (error: string, id?: number) => void;
   constructor(
     cfg: Config,
-    url = new URL(
-      import.meta.url.endsWith(".ts") ? "./worker.ts" : "./worker.js",
-      import.meta.url,
-    ),
+    url = new URL(import.meta.url.endsWith(".ts") ? "./worker.ts" : "./worker.js", import.meta.url),
   ) {
     this.worker = new Worker(url, {
       workerData: cfg,
@@ -33,110 +27,77 @@ export class TuiClient {
     this.worker.stdout?.resume();
     this.worker.stderr?.resume();
     this.ready = new Promise((resolve, reject) => {
-      this.worker.on("message", (response: Response) => {
-        if (response.type === "ready") {
-          this.onAgents?.(response.agents);
+      const die = (err: Error) => {
+        reject(err);
+        this.fail(err.message);
+      };
+      this.worker.on("message", (res: Response) => {
+        if (res.type === "ready") {
+          this.onAgents?.(res.agents);
           resolve();
-          return;
-        }
-        if (response.type === "fatal") {
-          reject(new Error(response.error));
-          this.fail(response.error);
-          return;
-        }
-        if (response.type === "search") {
-          this.onSearch?.(response);
-          return;
-        }
-        if (
-          response.type === "read" ||
-          response.type === "preview" ||
-          response.type === "info" ||
-          response.type === "message" ||
-          response.type === "error"
-        ) {
-          const waiter = this.waiters.get(response.id);
-          if (waiter) {
-            this.waiters.delete(response.id);
-            if (response.type === "error")
-              waiter.reject(new Error(response.error));
-            else waiter.resolve(response.result);
-          } else if (response.type === "error")
-            this.onError?.(response.error, response.id);
+        } else if (res.type === "fatal") die(new Error(res.error));
+        else if (res.type === "search") this.onSearch?.(res);
+        else if (res.type !== "closed") {
+          const w = this.waiters.get(res.id);
+          if (w) {
+            this.waiters.delete(res.id);
+            if (res.type === "error") w.reject(new Error(res.error));
+            else w.resolve(res.result);
+          } else if (res.type === "error") this.onError?.(res.error, res.id);
         }
       });
-      this.worker.on("error", (error) => {
-        reject(error);
-        this.fail(error.message);
-      });
+      this.worker.on("error", die);
       this.worker.on("exit", (code) => {
         this.ended = true;
-        if (!this.stopped) {
-          const error = new Error(`检索进程已退出 (${code})，按 F5 重试`);
-          reject(error);
-          this.fail(error.message);
-        }
+        if (!this.stopped) die(new Error(`检索进程已退出 (${code})，按 F5 重试`));
       });
     });
     void this.ready.catch(() => {});
   }
-  private fail(message: string) {
-    for (const waiter of this.waiters.values())
-      waiter.reject(new Error(message));
+  private fail(msg: string) {
+    for (const w of this.waiters.values()) w.reject(new Error(msg));
     this.waiters.clear();
-    if (!this.stopped) this.onError?.(message);
+    if (!this.stopped) this.onError?.(msg);
   }
-  private async post(request: Request) {
+  private async ensureReady() {
     await this.ready;
     if (this.stopped) throw new Error("检索进程已关闭");
-    this.worker.postMessage(request);
   }
   nextId() {
     return ++this.serial;
   }
-  search(id: number, options: Query) {
-    void this.post({ type: "search", id, options }).catch((error) =>
-      this.onError?.(error.message, id),
-    );
+  search(id: number, options: Query, immediate?: boolean) {
+    void this.ensureReady()
+      .then(() => this.worker.postMessage({ type: "search", id, options, immediate }))
+      .catch((err) => this.onError?.(err.message, id));
   }
   cancel() {
     if (!this.stopped) this.worker.postMessage({ type: "cancel" });
   }
-  async request(
-    request:
-      | { type: "preview"; session: string }
-      | { type: "info"; session: string }
-      | {
-          type: "read";
-          session: string;
-          from: number;
-          cursor?: string;
-          full?: boolean;
-        }
-      | { type: "message"; session: string; message: number; cursor?: string },
-  ): Promise<Result> {
+  async request(request: RpcRequest): Promise<Result> {
     const id = this.nextId();
-    await this.ready;
-    if (this.stopped) throw new Error("检索进程已关闭");
+    await this.ensureReady();
     return new Promise((resolve, reject) => {
       this.waiters.set(id, { resolve, reject });
       this.worker.postMessage({ ...request, id });
     });
   }
   close(): Promise<void> {
-    return (this.closeTask ??= (async () => {
-      this.stopped = true;
-      this.fail("检索进程已关闭");
-      if (this.ended) return;
-      let timer: ReturnType<typeof setTimeout>;
-      await new Promise<void>((resolve) => {
-        timer = setTimeout(() => {
-          void this.worker.terminate().then(() => resolve());
-        }, 4000);
-        this.worker.once("exit", () => resolve());
-        this.worker.postMessage({ type: "close" });
-      });
-      clearTimeout(timer!);
-    })());
+    if (!this.closeTask) {
+      this.closeTask = (async () => {
+        this.stopped = true;
+        this.fail("检索进程已关闭");
+        if (this.ended) return;
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => void this.worker.terminate().then(() => resolve()), 4000);
+          this.worker.once("exit", () => {
+            clearTimeout(timer);
+            resolve();
+          });
+          this.worker.postMessage({ type: "close" });
+        });
+      })();
+    }
+    return this.closeTask;
   }
 }

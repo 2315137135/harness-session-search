@@ -1,45 +1,24 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import {
-  CURSOR_MARKER,
-  Input,
-  ProcessTerminal,
-  matchesKey,
-  visibleWidth,
-  type Component,
-  type Terminal,
-} from "@earendil-works/pi-tui";
+import * as pt from "@earendil-works/pi-tui";
 import { saveEmbedding, type Config } from "../config.js";
-import {
-  queryInstruction,
-  safeUrl,
-  validateEmbedding,
-} from "../embedding-config.js";
+import { queryInstruction, safeUrl, validateEmbedding } from "../embedding-config.js";
+import { HitRegions, inlineButtons, onLeftClick } from "./chrome.js";
+import { runTui } from "./screen.js";
 import { fit, ink, oneLine, paneEdge, shortcut } from "./view.js";
-import { SessionTui } from "./screen.js";
 
-const fields = [
-  ["enabled", "语义搜索"],
-  ["provider", "服务类型"],
-  ["baseUrl", "API 地址"],
-  ["model", "模型 ID"],
-  ["apiKey", "API 密钥"],
-  ["apiKeyEnv", "密钥环境变量"],
-  ["revision", "缓存版本"],
-  ["queryInstruction", "查询指令"],
+const FIELDS = [
+  ["enabled", "语义搜索", "开启后搜索和索引会使用服务；关闭时仅用关键词。"],
+  ["provider", "服务类型", "OpenAI 兼容 /embeddings API 或 Ollama。"],
+  ["baseUrl", "API 地址", "填写完整基址，包含服务要求的 /v1。"],
+  ["model", "模型 ID", "填写嵌入模型 ID，聊天模型不能用于此处。"],
+  ["apiKey", "API 密钥", "输入仅显示圆点；清空可删除已保存的密钥。"],
+  ["apiKeyEnv", "密钥环境变量", "优先读取此变量；留空使用全局变量或已存密钥。"],
+  ["revision", "缓存版本", "同名模型替换权重后，修改版本以区分缓存。"],
+  ["queryInstruction", "查询指令", "可选 Qwen 格式检索指令；留空使用原始查询。"],
 ] as const;
-const help = [
-  "开启后搜索和索引会使用服务；关闭时仅用关键词。",
-  "OpenAI 兼容 /embeddings API 或 Ollama。",
-  "填写完整基址，包含服务要求的 /v1。",
-  "填写嵌入模型 ID，聊天模型不能用于此处。",
-  "输入仅显示圆点；清空可删除已保存的密钥。",
-  "优先读取此变量；留空使用全局变量或已存密钥。",
-  "同名模型替换权重后，修改版本以区分缓存。",
-  "可选 Qwen 格式检索指令；留空使用原始查询。",
-];
 
-export class ConfigView implements Component {
+export class ConfigView implements pt.Component {
   capturesViewportInput = true;
   focused = false;
   page: "home" | "embedding";
@@ -49,11 +28,9 @@ export class ConfigView implements Component {
   busy = false;
   dirty = false;
   message = "";
-  readonly input = new Input({ prompt: "" });
+  readonly input = new pt.Input({ prompt: "" });
   private cancel?: AbortController;
-  private hits: { y: number; x: number; end: number; action: () => void }[] =
-    [];
-
+  private hits = new HitRegions<(x: number) => void>();
   constructor(
     private cfg: Config,
     private redraw: () => void,
@@ -62,22 +39,18 @@ export class ConfigView implements Component {
     page: "home" | "embedding" = "home",
   ) {
     this.page = page;
-    this.draft = { ...cfg.embedding };
-    if (!existsSync(join(cfg.dataDir, "config.json"))) {
-      this.draft = {
-        ...this.draft,
-        provider: "openai",
-        baseUrl: "",
-        model: "",
-        revision: "",
-        queryInstruction: "",
-      };
-    }
+    this.draft = existsSync(join(cfg.dataDir, "config.json"))
+      ? { ...cfg.embedding }
+      : {
+          ...cfg.embedding,
+          provider: "openai",
+          baseUrl: "",
+          model: "",
+          revision: "",
+          queryInstruction: "",
+        };
   }
   invalidate() {}
-  private status() {
-    return this.cfg.embedding.enabled ? "已开启" : "已关闭";
-  }
   private change() {
     this.dirty = true;
     this.message = "";
@@ -85,33 +58,34 @@ export class ConfigView implements Component {
   }
   private begin() {
     if (this.busy) return;
-    const key = fields[this.selected][0];
+    const key = FIELDS[this.selected][0];
     if (key === "enabled") {
       this.draft.enabled = !this.draft.enabled;
-      this.change();
-    } else if (key === "provider") {
-      this.draft.provider =
-        this.draft.provider === "openai" ? "ollama" : "openai";
-      // Credentials belong to a service, so switching services clears the draft credentials.
-      this.draft.apiKey = undefined;
-      this.draft.apiKeyEnv = undefined;
-      this.draft.baseUrl =
-        this.draft.provider === "ollama" ? "http://127.0.0.1:11434" : "";
-      this.draft.model =
-        this.draft.provider === "ollama" ? "qwen3-embedding:0.6b" : "";
-      this.draft.revision = this.draft.model;
-      this.draft.queryInstruction = queryInstruction(this.draft.model);
-      this.change();
-    } else {
-      this.input.setValue(this.draft[key] ?? "");
-      this.input.handleInput("\x05");
-      this.input.focused = true;
-      this.editing = true;
-      this.redraw();
+      return this.change();
     }
+    if (key === "provider") {
+      const ollama = this.draft.provider === "openai";
+      const model = ollama ? "qwen3-embedding:0.6b" : "";
+      // Credentials belong to a service, so switching services clears the draft credentials.
+      Object.assign(this.draft, {
+        provider: ollama ? "ollama" : "openai",
+        apiKey: undefined,
+        apiKeyEnv: undefined,
+        baseUrl: ollama ? "http://127.0.0.1:11434" : "",
+        model,
+        revision: model,
+        queryInstruction: queryInstruction(model),
+      });
+      return this.change();
+    }
+    this.input.setValue(this.draft[key] ?? "");
+    this.input.handleInput("\x05");
+    this.input.focused = true;
+    this.editing = true;
+    this.redraw();
   }
   private commit() {
-    const key = fields[this.selected][0];
+    const key = FIELDS[this.selected][0];
     if (key === "enabled" || key === "provider") return;
     const value = oneLine(this.input.getValue()).trim();
     if (key === "model" && value !== this.draft.model) {
@@ -130,32 +104,27 @@ export class ConfigView implements Component {
   async apply(save: boolean) {
     if (this.busy || this.editing) return;
     this.busy = true;
-    const cancellation = new AbortController();
-    this.cancel = cancellation;
-    const embedding = { ...this.draft };
+    const ac = new AbortController();
+    this.cancel = ac;
+    const emb = { ...this.draft };
     this.message =
-      save && !embedding.enabled
-        ? "正在保存…"
-        : "正在测试连接（仅发送测试文本，最长 20 秒）…";
+      save && !emb.enabled ? "正在保存…" : "正在测试连接（仅发送测试文本，最长 20 秒）…";
     this.redraw();
     try {
-      const dimension =
-        !save || embedding.enabled
-          ? await validateEmbedding(embedding, cancellation.signal)
-          : undefined;
-      cancellation.signal.throwIfAborted();
+      const dim = !save || emb.enabled ? await validateEmbedding(emb, ac.signal) : undefined;
+      ac.signal.throwIfAborted();
       if (save) {
-        saveEmbedding(this.cfg.dataDir, embedding);
-        this.cfg = { ...this.cfg, embedding };
+        saveEmbedding(this.cfg.dataDir, emb);
+        this.cfg = { ...this.cfg, embedding: emb };
         this.dirty = false;
-        this.message = embedding.enabled
-          ? `已保存 · ${dimension} 维；运行 sess index --vectors 补齐向量。`
+        this.message = emb.enabled
+          ? `已保存 · ${dim} 维；运行 sess index --vectors 补齐向量。`
           : "已保存 · 语义搜索已关闭，使用关键词搜索。";
-      } else this.message = `连接成功 · ${dimension} 维；设置尚未保存。`;
-    } catch (error) {
-      this.message = cancellation.signal.aborted
+      } else this.message = `连接成功 · ${dim} 维；设置尚未保存。`;
+    } catch (err) {
+      this.message = ac.signal.aborted
         ? "已取消，配置未改变。"
-        : `未保存：${oneLine((error as Error).message)}`;
+        : `未保存：${oneLine((err as Error).message)}`;
     } finally {
       this.busy = false;
       this.cancel = undefined;
@@ -167,171 +136,99 @@ export class ConfigView implements Component {
     this.endEdit();
   }
   handleInput(data: string) {
-    const key = (name: Parameters<typeof matchesKey>[1]) =>
-      matchesKey(data, name);
-    if (key("ctrl+c")) {
+    const k = (n: Parameters<typeof pt.matchesKey>[1]) => pt.matchesKey(data, n);
+    if (k("ctrl+c")) {
       this.close();
       this.exit();
     } else if (this.busy) {
-      if (key("escape")) this.cancel?.abort();
+      if (k("escape")) this.cancel?.abort();
     } else if (this.editing) {
-      if (key("escape")) this.endEdit();
-      else if (key("enter")) this.commit();
+      if (k("escape")) this.endEdit();
+      else if (k("enter")) this.commit();
       else this.input.handleInput(data);
-    } else if (key("escape")) {
+    } else if (k("escape")) {
       if (this.page === "embedding") this.page = "home";
       else this.exit();
     } else if (this.page === "home") {
-      if (key("enter")) this.page = "embedding";
-    } else if (key("up") || key("down")) {
-      this.selected =
-        (this.selected + (key("up") ? fields.length - 1 : 1)) % fields.length;
-    } else if (key("enter") || data === " ") this.begin();
-    else if (data === "s") void this.apply(true);
-    else if (data === "t") void this.apply(false);
+      if (k("enter")) this.page = "embedding";
+    } else if (k("up") || k("down")) {
+      this.selected = (this.selected + (k("up") ? FIELDS.length - 1 : 1)) % FIELDS.length;
+    } else if (k("enter") || data === " ") this.begin();
+    else if (data === "s" || data === "t") void this.apply(data === "s");
     this.redraw();
   }
-  handleMouse: Component["handleMouse"] = (event) => {
-    if (event.button !== "left" || !["press", "click"].includes(event.type))
-      return;
-    if (event.type === "click") {
-      const hit = this.hits.find(
-        (h) => event.y === h.y && event.x >= h.x && event.x < h.end,
-      );
-      if (hit) hit.action();
-      this.redraw();
-    }
-    return { handled: true };
-  };
+  handleMouse: pt.Component["handleMouse"] = onLeftClick((e) => {
+    this.hits.find(e.x, e.y)?.value(e.x);
+    this.redraw();
+  });
+  private format(key: (typeof FIELDS)[number][0]): string {
+    if (key === "enabled") return this.draft.enabled ? "开启" : "关闭";
+    if (key === "apiKey") return this.draft.apiKey ? "••••••••（已设置）" : "（未设置）";
+    if (key === "baseUrl") return this.draft.baseUrl ? safeUrl(this.draft.baseUrl) : "（未设置）";
+    return oneLine(String(this.draft[key] || "（未设置）"));
+  }
   render(width: number): string[] {
-    this.hits = [];
+    this.hits.clear();
     const inner = Math.max(1, width - 2);
     const lines = [paneEdge(width, ink.title("sess · 设置"))];
-    const row = (text = "") => {
-      lines.push(ink.border("│") + fit(text, inner) + ink.border("│"));
+    const row = (t = "") => lines.push(ink.border("│") + fit(t, inner) + ink.border("│"));
+    const btn = (t: string, fn: () => void) => {
+      this.hits.add(1, width - 1, lines.length, fn);
+      row(t);
     };
-    const button = (text: string, action: () => void) => {
-      this.hits.push({ x: 1, end: width - 1, y: lines.length, action });
-      row(text);
-    };
+    const dirty = this.dirty ? " · 未保存" : "";
     if (this.page === "home") {
+      const open = () => (this.page = "embedding");
+      const st = this.cfg.embedding.enabled ? "已开启" : "已关闭";
       row();
-      button(
-        ink.selected(
-          fit(
-            ` 嵌入 Embedding · ${this.status()}${this.dirty ? " · 未保存" : ""}`,
-            inner - 2,
-          ),
-        ),
-        () => {
-          this.page = "embedding";
-        },
-      );
+      btn(ink.selected(fit(` 嵌入 Embedding · ${st}${dirty}`, inner - 2)), open);
       row();
       row(" 为关键词搜索增加可选的语义检索。");
       row(" 支持 OpenAI 兼容 API 和 Ollama。");
       row();
-      button(shortcut("Enter", "打开"), () => {
-        this.page = "embedding";
-      });
-      button(shortcut("Esc", "退出"), this.exit);
+      btn(shortcut("Enter", "打开"), open);
+      btn(shortcut("Esc", "退出"), this.exit);
     } else {
-      row(
-        ` ${ink.blue("嵌入 Embedding")}${this.dirty ? ink.muted(" · 未保存") : ""}`,
-      );
+      row(` ${ink.blue("嵌入 Embedding")}${dirty ? ink.muted(dirty) : ""}`);
       row(" 服务接收索引正文和查询；连接测试只发送测试文本。");
       row();
-      const capacity = Math.max(1, Math.min(fields.length, this.rows() - 12));
-      const start = Math.max(
-        0,
-        Math.min(this.selected - capacity + 1, fields.length - capacity),
-      );
-      for (let i = start; i < start + capacity; i++) {
-        const [key, label] = fields[i];
-        let value: string;
-        if (key === "enabled") value = this.draft.enabled ? "开启" : "关闭";
-        else if (key === "apiKey")
-          value = this.draft.apiKey ? "••••••••（已设置）" : "（未设置）";
-        else if (key === "baseUrl")
-          value = this.draft.baseUrl
-            ? safeUrl(this.draft.baseUrl)
-            : "（未设置）";
-        else value = oneLine(String(this.draft[key] || "（未设置）"));
+      const cap = Math.max(1, Math.min(FIELDS.length, this.rows() - 12));
+      const start = Math.max(0, Math.min(this.selected - cap + 1, FIELDS.length - cap));
+      for (let i = start; i < start + cap; i++) {
+        const [key, label] = FIELDS[i];
         const prefix = ` ${fit(label, 14)} `;
+        let val: string;
         if (this.editing && this.selected === i) {
-          const available = Math.max(1, inner - visibleWidth(prefix));
-          value =
+          const avail = Math.max(1, inner - pt.visibleWidth(prefix));
+          const n = Math.min(Array.from(this.input.getValue()).length, avail - 1);
+          val =
             key === "apiKey"
-              ? fit(
-                  "•".repeat(
-                    Math.min(
-                      Array.from(this.input.getValue()).length,
-                      available - 1,
-                    ),
-                  ) +
-                    CURSOR_MARKER +
-                    ink.selected(" "),
-                  available,
-                )
-              : this.input.render(available)[0];
-        } else value = ink.blue(value);
-        const text = fit(prefix + value, inner);
-        button(this.selected === i ? ink.sessionSelected(text) : text, () => {
+              ? fit(`${"•".repeat(n)}${pt.CURSOR_MARKER}${ink.selected(" ")}`, avail)
+              : this.input.render(avail)[0];
+        } else val = ink.blue(this.format(key));
+        const text = fit(prefix + val, inner);
+        btn(this.selected === i ? ink.sessionSelected(text) : text, () => {
           if (this.editing || this.busy) return;
           this.selected = i;
           this.begin();
         });
       }
       row();
-      row(` ${ink.muted(help[this.selected])}`);
-      row(
-        ` ${ink.muted(oneLine(this.message) || (this.editing ? "回车确认此项，Esc 取消编辑。" : "修改后保存才会生效。"))}`,
-      );
+      row(` ${ink.muted(FIELDS[this.selected][2])}`);
+      const fb = this.editing ? "回车确认此项，Esc 取消编辑。" : "修改后保存才会生效。";
+      row(` ${ink.muted(oneLine(this.message) || fb)}`);
       if (this.editing) {
-        button(shortcut("Enter", "确认"), () => this.commit());
-        button(shortcut("Esc", "取消编辑"), () => this.endEdit());
-      } else if (this.busy) {
-        button(shortcut("Esc", "取消测试"), () => this.cancel?.abort());
-      } else {
-        button(
-          `${shortcut("↑↓", "选择")}  ${shortcut("Enter", "编辑 / 切换")}`,
-          () => this.begin(),
-        );
-        // Separate hit regions keep all displayed actions clickable.
-        let actions = " ";
-        for (const [label, key, action] of [
-          [
-            "测试连接",
-            "t",
-            () => {
-              void this.apply(false);
-            },
-          ],
-          [
-            "保存",
-            "s",
-            () => {
-              void this.apply(true);
-            },
-          ],
-          [
-            "返回",
-            "Esc",
-            () => {
-              this.page = "home";
-            },
-          ],
-        ] as const) {
-          const text = shortcut(key, label);
-          this.hits.push({
-            x: 1 + visibleWidth(actions),
-            end: 1 + visibleWidth(actions + text),
-            y: lines.length,
-            action,
-          });
-          actions += text + "  ";
-        }
-        row(actions);
+        btn(shortcut("Enter", "确认"), () => this.commit());
+        btn(shortcut("Esc", "取消编辑"), () => this.endEdit());
+      } else if (this.busy) btn(shortcut("Esc", "取消测试"), () => this.cancel?.abort());
+      else {
+        btn(`${shortcut("↑↓", "选择")}  ${shortcut("Enter", "编辑 / 切换")}`, () => this.begin());
+        const items: [string, () => void][] = [
+          [shortcut("t", "测试连接"), () => void this.apply(false)],
+          [shortcut("s", "保存"), () => void this.apply(true)],
+          [shortcut("Esc", "返回"), () => (this.page = "home")],
+        ];
+        row(inlineButtons(items, this.hits, lines.length, " ", "  "));
       }
     }
     lines.push(paneEdge(width, "", true));
@@ -342,44 +239,20 @@ export class ConfigView implements Component {
 export async function openConfigTui(
   cfg: Config,
   page: "home" | "embedding" = "home",
-  terminal?: Terminal,
+  terminal?: pt.Terminal,
 ) {
-  if (!terminal && (!process.stdin.isTTY || !process.stdout.isTTY))
-    throw new Error(
-      "sess config 需要交互终端；脚本中使用 sess config embedding --help 或 --status",
+  const ttyError = "sess config 需要交互终端；脚本中使用 sess config embedding --help 或 --status";
+  await runTui({ terminal, ttyError }, ({ terminal: term, tui, finish }) => {
+    const view = new ConfigView(
+      cfg,
+      () => tui.requestRender(),
+      finish,
+      () => term.rows,
+      page,
     );
-  const term = terminal ?? new ProcessTerminal();
-  const tui = new SessionTui(term, true, undefined, {
-    mouse: true,
-    copyOnSelect: false,
-  });
-  let finish!: () => void;
-  const done = new Promise<void>((resolve) => {
-    finish = resolve;
-  });
-  const view = new ConfigView(
-    cfg,
-    () => tui.requestRender(),
-    finish,
-    () => term.rows,
-    page,
-  );
-  const exit = () => {
-    view.close();
-    finish();
-  };
-  process.once("SIGINT", exit);
-  process.once("SIGTERM", exit);
-  try {
     tui.setLayoutRoot(view);
     tui.setFocus(view);
     tui.start();
-    await done;
-  } finally {
-    view.close();
-    tui.stop();
-    process.off("SIGINT", exit);
-    process.off("SIGTERM", exit);
-    process.stdin.pause();
-  }
+    return () => view.close();
+  });
 }

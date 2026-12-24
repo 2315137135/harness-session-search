@@ -10,7 +10,6 @@ export type PreviewItem = TimelineItem & {
   omittedBefore?: number;
   userPrompt?: UserPrompt;
 };
-
 export interface SessionRow {
   agent?: string | null;
   sessionId: string;
@@ -29,27 +28,22 @@ export interface Query {
   sources?: Source[];
   ops: boolean;
 }
-export type Request =
-  | { type: "search"; id: number; options: Query }
-  | { type: "cancel" }
+export type RpcRequest =
+  | { type: "preview"; session: string }
+  | { type: "info"; session: string }
   | {
       type: "read";
-      id: number;
       session: string;
       from: number;
       cursor?: string;
       full?: boolean;
     }
-  | { type: "preview"; id: number; session: string }
-  | { type: "info"; id: number; session: string }
-  | {
-      type: "message";
-      id: number;
-      session: string;
-      message: number;
-      cursor?: string;
-    }
-  | { type: "close" };
+  | { type: "message"; session: string; message: number; cursor?: string };
+export type Request =
+  | { type: "search"; id: number; options: Query; immediate?: boolean }
+  | { type: "cancel" }
+  | { type: "close" }
+  | (RpcRequest & { id: number });
 export type Response =
   | { type: "ready"; agents: string[] }
   | { type: "closed" }
@@ -62,18 +56,12 @@ export type Response =
       ms: number;
       warnings?: string[];
     }
-  | {
-      type: "read" | "preview" | "info" | "message";
-      id: number;
-      result: Result;
-    }
+  | { type: RpcRequest["type"]; id: number; result: Result }
   | { type: "error"; id: number; error: string };
 export type WorkerConfig = Config;
-export function searchOptions(q: Query, signal: AbortSignal): SearchOptions {
-  return {
-    ...q,
-    cwd: q.scope === "all" ? undefined : q.cwd,
-    limit: 20,
-    signal,
-  };
-}
+export const searchOptions = (q: Query, signal: AbortSignal): SearchOptions => ({
+  ...q,
+  cwd: q.scope === "all" ? undefined : q.cwd,
+  limit: 20,
+  signal,
+});

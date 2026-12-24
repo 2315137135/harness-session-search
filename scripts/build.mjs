@@ -1,4 +1,4 @@
-import { rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createRequire, isBuiltin } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -58,3 +58,9 @@ writeFileSync(
   join(root, "dist/src/adapters/pi-sdk.js"),
   bundled.outputFiles[0].contents,
 );
+for (const entry of readdirSync(join(root, "src/adapters")))
+  if (entry.endsWith(".json"))
+    copyFileSync(
+      join(root, "src/adapters", entry),
+      join(root, "dist/src/adapters", entry),
+    );

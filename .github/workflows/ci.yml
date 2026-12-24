@@ -19,6 +19,7 @@ jobs:
           cache-dependency-path: package-lock.json
       - run: npm ci
       - run: npm run typecheck
+      - run: npm run lint
       - run: npm test
       - run: npm run check:package
   windows:
@@ -32,5 +33,6 @@ jobs:
           cache-dependency-path: package-lock.json
       - run: npm ci
       - run: npm run typecheck
+      - run: npm run lint
       - run: npx tsx --test test/codex.test.ts test/windows.test.ts
       - run: npm run check:package

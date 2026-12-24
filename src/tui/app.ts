@@ -1,172 +1,129 @@
-import { SOURCES as SESSION_SOURCES } from "../types.js";
 import { appendFileSync } from "node:fs";
-import spawn from "cross-spawn";
-import {
-  ProcessTerminal,
-  Input,
-  ScrollView,
-  Markdown,
-  HStack,
-  VStack,
-  matchesKey,
-  truncateToWidth,
-  visibleWidth,
-  type Component,
-  type OverlayHandle,
-} from "@earendil-works/pi-tui";
+import type { ChildProcess } from "node:child_process";
+import * as pt from "@earendil-works/pi-tui";
 import type { Config } from "../config.js";
-import type { Source } from "../types.js";
 import type { SessionMetadata } from "../service.js";
+import { SOURCES as SESSION_SOURCES, type Source } from "../types.js";
+import * as ui from "./chrome.js";
 import { TuiClient } from "./client.js";
-import { SessionTui } from "./screen.js";
 import { FilterBar } from "./filters.js";
+import { copyCommand, runResumeChild } from "./platform.js";
 import type { Query, SessionRow } from "./protocol.js";
-import { copyCommand, resumeEnvironment } from "./platform.js";
-import {
-  Timeline,
-  component,
-  fit,
-  ink,
-  markdownTheme,
-  metadataText,
-  oneLine,
-  rowLines,
-  safe,
-  shortcut,
-  paneEdge,
-} from "./view.js";
+import { runTui, type RunTuiContext } from "./screen.js";
+import * as v from "./view.js";
 
 const SOURCES: (Source | undefined)[] = [undefined, ...SESSION_SOURCES];
-type Action =
-  | "search"
-  | "resume"
-  | "copy"
-  | "directory"
-  | "source"
-  | "agent"
-  | "refresh"
-  | "info"
-  | "quit";
-type Mode = "list" | "search";
-
-class ReadingView extends ScrollView {
-  onScroll?: () => void;
-  override updateLayout(
-    contentHeight: number,
-    viewportHeight: number,
-    requestRender: () => void,
-  ) {
-    // Scrolling also changes the pinned prompt outside the scroll view.
-    super.updateLayout(
-      contentHeight,
-      viewportHeight,
-      this.onScroll ?? requestRender,
-    );
-  }
+const TTY_ERR = "sess TUI 需要交互终端；脚本中请使用 sess search 或 sess --help";
+type KeyName = Parameters<typeof pt.matchesKey>[1];
+const ACTIONS = [
+  ["search", "编辑搜索", "/", "/"],
+  ["resume", "恢复选中会话", "r", "r", "f2"],
+  ["copy", "复制完整恢复命令", "c", "c", "f3"],
+  ["directory", "切换目录范围", "d", "d", "f4"],
+  ["source", "切换会话来源", "s", "s"],
+  ["agent", "切换具名代理", "a", "a"],
+  ["refresh", "刷新索引快照", "F5", "", "f5"],
+  ["info", "查看元信息与源文件", "m", "m"],
+  ["quit", "退出 sess", "Ctrl+C", "", "ctrl+c"],
+] as const;
+type Action = (typeof ACTIONS)[number][0];
+const BY_KEY = new Map<string, Action>(ACTIONS.map((a) => [a[2], a[0]]));
+const BY_CHAR = new Map<string, Action>(ACTIONS.filter((a) => a[3]).map((a) => [a[3], a[0]]));
+const FN_KEYS = ACTIONS.filter((a) => a[4] && a[4] !== "ctrl+c");
+interface Host {
+  client: TuiClient;
+  suspended: boolean;
+  child?: ChildProcess;
+  terminateAfter: boolean;
+  quit?: () => void;
 }
+const trace = (event: string, fields?: Record<string, unknown>) => {
+  const f = process.env.SESS_TUI_TRACE;
+  if (f) appendFileSync(f, `${JSON.stringify({ event, at: performance.now(), ...fields })}\n`);
+};
 
-export async function openTui(
+function mountApp(
   cfg: Config,
-  initial = "",
-  _all = true,
-): Promise<void> {
-  if (!process.stdin.isTTY || !process.stdout.isTTY)
-    throw new Error(
-      "sess TUI 需要交互终端；脚本中请使用 sess search 或 sess --help",
-    );
-  const terminal = new ProcessTerminal();
-  const tui = new SessionTui(terminal, true, undefined, {
-    mouse: true,
-    copyOnSelect: false,
-  });
+  initial: string,
+  host: Host,
+  { terminal, tui, finish }: RunTuiContext,
+) {
   const input = Object.assign(
-    new Input({
+    new pt.Input({
       prompt: " › ",
       placeholder: "关键词、项目名，或 -排除词",
-      placeholderStyle: ink.muted,
+      placeholderStyle: v.ink.muted,
     }),
     { capturesViewportInput: true },
   );
   input.setValue(initial);
   input.handleInput("\x05");
-  input.capturesViewportInput = true;
-  const passive: Component = {
-    ...component(() => []),
-    capturesViewportInput: true,
-  };
-  const timeline = new Timeline();
-  const scrollbar = {
-    follow: "none" as const,
-    overscroll: "contain" as const,
-    scrollbar: "auto" as const,
-    scrollbarTrackStyle: ink.faint,
-    scrollbarThumbStyle: ink.muted,
-  };
-  const right = new ReadingView(timeline, scrollbar);
-  let client: TuiClient;
-  let rows: SessionRow[] = [],
-    selected = 0;
-  let mode: Mode = "list";
-  let narrow = terminal.columns < 100,
-    sourceIndex = 0,
-    agent: string | undefined,
-    scope: "cwd" | "all" = "all";
+  const passive: pt.Component = { ...v.component(() => []), capturesViewportInput: true };
+  const timeline = new v.Timeline();
+  const right = new ui.ReadingView(timeline, ui.SCROLLBAR);
+
+  let rows: SessionRow[] = [];
+  let selected = 0;
+  let mode: "list" | "search" = "list";
+  let sourceIndex = 0;
+  let agent: string | undefined;
+  let scope: "cwd" | "all" = "all";
   let page: "preview" | "conversation" = "preview";
-  let summary = "正在打开索引…",
-    resultStats = "";
-  let message = summary,
-    busy = true,
-    tick = 0,
-    exiting = false,
-    suspended = false,
-    actionBusy = false;
-  let queryId = 0,
-    appliedId = -1,
-    previewId = 0,
-    pageCursor: string | undefined,
-    pageHasNext = false,
-    pageFrom = 1,
-    previewSession = "",
-    previewLoading = false;
-  let noticeTimer: ReturnType<typeof setTimeout> | undefined,
-    debounce: ReturnType<typeof setTimeout> | undefined;
-  let layoutKey = "",
-    overlay: OverlayHandle | undefined,
-    menuKind: "help" | "meta" | undefined,
-    menuIndex = 0;
-  let pasting = false,
-    currentPreviewWidth = 0;
-  let activeChild: ReturnType<typeof spawn> | undefined,
-    terminateAfterChild = false;
-  let completed!: () => void;
-  const done = new Promise<void>((resolve) => {
-    completed = resolve;
-  });
+  let summary = "正在打开索引…";
+  let stats = "";
+  let message = summary;
+  let busy = false;
+  let tick = 0;
+  let exiting = false;
+  let actionBusy = false;
+  let pasting = false;
+  let queryId = 0;
+  let appliedId = -1;
+  let previewId = 0;
+  let pageFrom = 1;
+  let pageHasNext = false;
+  let pageCursor: string | undefined;
+  let previewSession = "";
+  let previewLoading = false;
+  let layoutKey = "";
+  let previewCols = 0;
+  let menuIndex = 0;
+  let menuKind: "help" | "meta" | undefined;
+  let overlay: pt.OverlayHandle | undefined;
+  let metaView: pt.ScrollView | undefined;
+  let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+  let debounce: ReturnType<typeof setTimeout> | undefined;
+  let previewTimer: ReturnType<typeof setTimeout> | undefined;
+  let anim: ReturnType<typeof setInterval> | undefined;
+
+  const isNarrow = () => terminal.columns < 100;
   const current = () => rows[selected];
-  let metaView: ScrollView | undefined;
-  const activeView = () => right;
   const render = () => {
-    if (!exiting && !suspended) tui.requestRender();
+    if (!exiting && !host.suspended) tui.requestRender();
   };
   right.onScroll = render;
-  const trace = (event: string, fields: Record<string, unknown> = {}) => {
-    if (process.env.SESS_TUI_TRACE)
-      appendFileSync(
-        process.env.SESS_TUI_TRACE,
-        JSON.stringify({ event, at: performance.now(), ...fields }) + "\n",
-      );
+  const setBusy = (next: boolean) => {
+    busy = next;
+    if (busy && !exiting && !host.suspended)
+      anim ??= setInterval(() => {
+        tick++;
+        render();
+      }, 120);
+    else if (anim) {
+      clearInterval(anim);
+      anim = undefined;
+    }
   };
-  const query = (): Query => ({
-    query: input.getValue().trim(),
-    cwd: process.cwd(),
-    scope,
-    agent,
-    sources: SOURCES[sourceIndex] ? [SOURCES[sourceIndex]!] : undefined,
-    ops: false,
-  });
+  const clearTimers = () => {
+    setBusy(false);
+    clearTimeout(debounce);
+    clearTimeout(noticeTimer);
+    clearTimeout(previewTimer);
+  };
+  const onErr = (err: unknown) => setMessage((err as Error).message);
   const setMessage = (text: string, transient = false) => {
     clearTimeout(noticeTimer);
-    message = oneLine(text);
+    message = v.oneLine(text);
     if (transient)
       noticeTimer = setTimeout(() => {
         message = summary;
@@ -174,7 +131,7 @@ export async function openTui(
       }, 4000);
     render();
   };
-  const setMode = (next: Mode) => {
+  const setMode = (next: "list" | "search") => {
     mode = next;
     tui.setFocus(mode === "search" ? input : passive);
     layout();
@@ -183,39 +140,21 @@ export async function openTui(
   const leaveSearch = () => {
     if (mode === "search") setMode("list");
   };
-  const list = component((width) => {
-    if (!rows.length)
-      return [
-        "",
-        ink.muted(truncateToWidth("   没有找到会话", width)),
-        "",
-        ink.muted(
-          truncateToWidth(
-            scope === "cwd" ? "   d 切换到全部目录" : "   试试更短的关键词",
-            width,
-          ),
-        ),
-        ink.muted(truncateToWidth("   首次使用：sess index", width)),
-      ];
-    return rows.flatMap((row, index) =>
-      rowLines(row, index === selected, width),
+  const list = v.component((w) => {
+    if (rows.length) return rows.flatMap((r, i) => v.rowLines(r, i === selected, w));
+    const tip = scope === "cwd" ? "   d 切换到全部目录" : "   试试更短的关键词";
+    return ["", "   没有找到会话", "", tip, "   首次使用：sess index"].map((l) =>
+      l ? v.ink.muted(pt.truncateToWidth(l, w)) : "",
     );
   });
-  list.handleMouse = (event) => {
-    if (event.button === "left" && event.type === "press")
-      return { handled: true };
-    if (event.button === "left" && event.type === "click") {
-      const index = Math.floor(event.y / 2);
-      if (index < rows.length) {
-        choose(index);
-        leaveSearch();
-        if (event.clickCount === 2) void openConversation();
-      }
-      return { handled: true };
-    }
-    return undefined;
-  };
-  const left = new ScrollView(list, scrollbar);
+  list.handleMouse = ui.onLeftClick((e) => {
+    const i = Math.floor(e.y / 2);
+    if (i >= rows.length) return;
+    choose(i);
+    leaveSearch();
+    if (e.clickCount === 2) void setPage("conversation");
+  });
+  const left = new pt.ScrollView(list, ui.SCROLLBAR);
   const filterValues = (): number[] => [
     scope === "cwd" ? 1 : 0,
     sourceIndex,
@@ -223,310 +162,125 @@ export async function openTui(
   ];
   const filters = new FilterBar(
     filterValues,
-    (group, value) => {
-      const previous = filterValues()[group];
-      if (previous === value) return;
-      if (group === 0) scope = value ? "cwd" : "all";
-      else if (group === 1) sourceIndex = value;
-      else agent = filters.agents[value - 1];
+    (g, val) => {
+      if (filterValues()[g] === val) return;
+      if (g === 0) scope = val ? "cwd" : "all";
+      else if (g === 1) sourceIndex = val;
+      else agent = filters.agents[val - 1];
       search(true);
     },
     leaveSearch,
   );
-  function actionLine(
-    draw: (width: number) => readonly string[],
-    paginate = (direction: number) => {
-      void flip(direction).catch((error) => setMessage(error.message));
-    },
-  ): Component {
-    let hits: { x: number; end: number; y: number; key: string }[] = [];
-    return {
-      invalidate() {},
-      render(width) {
-        const lines = draw(width);
-        hits = [];
-        lines.forEach((line, y) => {
-          const text = safe(line);
-          for (const match of text.matchAll(/(?:[^\s│╭╰─]+ )?\[([^\]]+)\]/g)) {
-            hits.push({
-              x: visibleWidth(text.slice(0, match.index)),
-              end: visibleWidth(text.slice(0, match.index! + match[0].length)),
-              y,
-              key: match[1],
-            });
-          }
-        });
-        return lines;
-      },
-      handleMouse(event) {
-        if (event.button !== "left") return undefined;
-        if (event.type === "press") return { handled: true };
-        if (event.type !== "click") return undefined;
-        const hit = hits.find(
-          (hit) => hit.y === event.y && event.x >= hit.x && event.x < hit.end,
-        );
-        if (!hit) return undefined;
-        if (hit.key === "←→")
-          paginate(event.x < (hit.x + hit.end) / 2 ? -1 : 1);
-        else if (hit.key === "Esc") {
-          if (menuKind) closeMenu();
-          else if (mode === "search") leaveSearch();
-          else void closeConversation();
-        } else if (hit.key === "Enter") {
-          if (mode === "search") {
-            search(true);
-            leaveSearch();
-          } else void openConversation();
-        } else {
-          const action = (
-            {
-              "/": "search",
-              r: "resume",
-              c: "copy",
-              m: "info",
-              F5: "refresh",
-              "Ctrl+C": "quit",
-            } as Record<string, Action>
-          )[hit.key];
-          if (action) void perform(action);
-        }
-        return { handled: true };
-      },
-    };
-  }
-  const footer = actionLine((width) => {
-    const controls = ` ${shortcut("F5", "刷新")}  ${shortcut("Ctrl+C", "退出")}`;
-    const signal = busy ? ["◐", "◓", "◑", "◒"][tick % 4] : "●";
-    const showControls = width >= 60;
-    const stats =
-      width < 60
-        ? resultStats.replace(/ 条(?:最近会话|关键词结果|搜索结果)/, " 条")
-        : resultStats;
-    const text = truncateToWidth(
-      `${signal} ${stats || message}`,
-      Math.max(0, width - (showControls ? visibleWidth(controls) + 2 : 1)),
-    );
-    const notice =
-      message === summary
-        ? summary.slice(resultStats.length).replace(/^ · /, "")
-        : message;
-    const leftText = showControls
-      ? truncateToWidth(
-          controls + (notice && resultStats ? `  ${ink.muted(notice)}` : ""),
-          Math.max(0, width - visibleWidth(text) - 2),
-        )
-      : "";
-    return [
-      leftText +
-        " ".repeat(
-          Math.max(0, width - visibleWidth(leftText) - visibleWidth(text) - 1),
-        ) +
-        (resultStats
-          ? text
-              .split(/(\d+)/)
-              .map((part) =>
-                /^\d+$/.test(part) ? ink.green(part) : ink.muted(part),
-              )
-              .join("")
-          : ink.muted(text)) +
-        " ",
-    ];
-  });
-  const sessionActions = (width: number) =>
-    `${shortcut("r", "恢复")} ${shortcut("c", width < 50 ? "复制" : "复制恢复命令")}`;
-  function independentWheel(view: ScrollView, pane: string) {
-    (view as Component).handleMouse = (event) => {
-      if (event.type !== "wheel") return undefined;
-      const rest = view.scrollBy(event.wheelDelta ?? 0);
+  const onShortcut = (key: string, side: -1 | 1) => {
+    if (key === "←→") return void flip(side).catch(onErr);
+    if (key === "Esc")
+      return menuKind ? closeMenu() : mode === "search" ? leaveSearch() : void setPage("preview");
+    if (key === "Enter") {
+      if (mode !== "search") return void setPage("conversation");
+      search(true);
+      return leaveSearch();
+    }
+    const a = BY_KEY.get(key);
+    if (a) void perform(a);
+  };
+  const footer = ui.actionBar(
+    (w) => ui.renderFooter(w, busy, tick, stats, message, summary),
+    onShortcut,
+  );
+  const sessActs = (w: number) =>
+    `${v.shortcut("r", "恢复")} ${v.shortcut("c", w < 50 ? "复制" : "复制恢复命令")}`;
+  const wheelLog = (pane: string) =>
+    trace("wheel", {
+      pane,
+      left: left.scrollTop,
+      right: right.scrollTop,
+      meta: metaView?.scrollTop ?? 0,
+    });
+  const bindWheel = (view: pt.ScrollView, pane: string) => {
+    (view as pt.Component).handleMouse = (e) => {
+      if (e.type !== "wheel") return undefined;
+      const rest = view.scrollBy(e.wheelDelta ?? 0);
       if (rest && view === right && page === "conversation")
-        void flip(Math.sign(rest)).catch((error) => setMessage(error.message));
-      trace("wheel", {
-        pane,
-        left: left.scrollTop,
-        right: right.scrollTop,
-        meta: metaView?.scrollTop ?? 0,
-      });
+        void flip(Math.sign(rest)).catch(onErr);
+      wheelLog(pane);
       return { handled: true, render: false };
     };
-  }
-  independentWheel(left, "list");
-  independentWheel(right, "timeline");
-  function frame(
-    view: Component,
-    title: (width: number) => string,
-    hint: (width: number) => string,
-    edges: () => "full" | "left" | "right" = () => "full",
-    pinned?: Component,
-  ): Component {
-    const edge = (width: number, label: string, bottom = false) =>
-      paneEdge(
-        width,
-        label,
-        bottom,
-        edges() === "left"
-          ? { right: "" }
-          : edges() === "right"
-            ? { left: bottom ? "┴" : "┬" }
-            : {},
-      );
-    const side = () =>
-      component(() =>
-        Array.from({ length: terminal.rows }, () => ink.border("│")),
-      );
-    const contentRow = (content: Component) =>
-      new HStack([
-        { component: side(), basis: 1, shrink: 0 },
-        { component: content, basis: 0, grow: 1, minSize: 1 },
-        {
-          component: side(),
-          basis: 1,
-          shrink: 0,
-          visible: () => edges() !== "left",
-        },
-      ]);
-    return new VStack([
-      {
-        component: actionLine((width) => [edge(width, title(width))]),
-        basis: 1,
-        shrink: 0,
-      },
-      ...(pinned
-        ? [{ component: contentRow(pinned), basis: 1, shrink: 0 }]
-        : []),
-      {
-        component: contentRow(view),
-        basis: 0,
-        grow: 1,
-        minSize: 1,
-      },
-      {
-        component: actionLine((width) => [edge(width, hint(width), true)]),
-        basis: 1,
-        shrink: 0,
-      },
-    ]);
-  }
-  const searchDisplay: Component = component((width) =>
+  };
+  bindWheel(left, "list");
+  bindWheel(right, "timeline");
+  const frame = ui.makeFrame(() => terminal.rows, onShortcut);
+  const searchDisplay = v.component((w) =>
     mode === "search"
-      ? input.render(width)
-      : [
-          fit(
-            ` › ${input.getValue() || ink.muted("关键词、项目名，或 -排除词")}`,
-            width,
-          ),
-        ],
+      ? input.render(w)
+      : [v.fit(` › ${input.getValue() || v.ink.muted("关键词、项目名，或 -排除词")}`, w)],
   );
-  searchDisplay.handleMouse = (event) => {
-    if (event.type === "press" || event.type === "click") setMode("search");
-    return input.handleMouse(event);
+  searchDisplay.handleMouse = (e) => {
+    if (e.type === "press" || e.type === "click") setMode("search");
+    return input.handleMouse(e);
   };
-  const searchFrame = frame(
-    searchDisplay,
-    () =>
-      `${ink.title("搜索")} ${shortcut("/", "")}${mode === "search" ? `  ${shortcut("Esc", "返回")} ${shortcut("Enter", "结果")}` : ""}`,
-    () => "",
-  );
-  searchFrame.handleMouse = (event) => {
-    if (event.button === "left" && event.type === "press")
-      return { handled: true };
-    if (event.button === "left" && event.type === "click") {
-      setMode("search");
-      return { handled: true };
-    }
-    return undefined;
-  };
-  const compactSearch: Component = new HStack([
-    {
-      component: actionLine(() => [
-        shortcut(mode === "search" ? "Esc" : "/", "") + " ",
-      ]),
-      basis: 6,
-      shrink: 0,
-    },
-    { component: searchDisplay, basis: 0, grow: 1, minSize: 1 },
+  const focusSearch = ui.onLeftClick(() => setMode("search"));
+  const searchTitle = () =>
+    `${v.ink.title("搜索")} ${v.shortcut("/", "")}${mode === "search" ? `  ${v.shortcut("Esc", "返回")} ${v.shortcut("Enter", "结果")}` : ""}`;
+  const searchFrame = frame(searchDisplay, searchTitle, () => "");
+  searchFrame.handleMouse = focusSearch;
+  const compactSearch: pt.Component = new pt.HStack([
+    ui.fixed(
+      ui.actionBar(() => [`${v.shortcut(mode === "search" ? "Esc" : "/", "")} `], onShortcut),
+      6,
+    ),
+    ui.flex(searchDisplay),
   ]);
-  compactSearch.handleMouse = searchFrame.handleMouse;
+  compactSearch.handleMouse = focusSearch;
   const listFrame = frame(
     left,
     () =>
-      `${ink.green(rows.length ? String(selected + 1) : "0")}${ink.muted("/" + rows.length)}`,
-    (width) => (narrow ? sessionActions(width) : ""),
-    () => (narrow ? "full" : "left"),
+      `${v.ink.green(rows.length ? String(selected + 1) : "0")}${v.ink.muted(`/${rows.length}`)}`,
+    (w) => (isNarrow() ? sessActs(w) : ""),
+    () => (isNarrow() ? "full" : "left"),
   );
-  const recentPrompt = component((width) => {
-    const user = timeline.promptAt(right.scrollTop);
-    return [
-      ink.userMessage(
-        fit(
-          user
-            ? ` ${ink.accent("↪")} ${ink.blue("最近提问")} ${ink.green("#" + user.seq)} ${ink.text(oneLine(user.text).replace(/\s+/g, " ").trim())}`
-            : ` ${ink.muted(previewLoading ? "正在读取最近提问…" : "此处之前没有用户消息")}`,
-          width,
-        ),
-      ),
-    ];
+  const recentPrompt = v.component((w) => {
+    const u = timeline.promptAt(right.scrollTop);
+    const txt = u ? v.oneLine(u.text).replace(/\s+/g, " ").trim() : "";
+    const body = u
+      ? ` ${v.ink.accent("↪")} ${v.ink.blue("最近提问")} ${v.ink.green(`#${u.seq}`)} ${v.ink.text(txt)}`
+      : ` ${v.ink.muted(previewLoading ? "正在读取最近提问…" : "此处之前没有用户消息")}`;
+    return [v.ink.userMessage(v.fit(body, w))];
   });
-  recentPrompt.handleMouse = (event) => {
-    if (event.button !== "left") return undefined;
-    if (event.type === "press") return { handled: true };
-    if (event.type === "click") {
-      void jumpToUserPrompt().catch((error) => setMessage(error.message));
-      return { handled: true };
-    }
-    return undefined;
-  };
+  recentPrompt.handleMouse = ui.onLeftClick(() => void jumpToUserPrompt().catch(onErr));
   const previewFrame = () =>
     frame(
       right,
-      () =>
-        `${ink.title(page === "conversation" ? "正文" : "预览")} ${page === "conversation" ? shortcut("Esc", "预览") : shortcut("Enter", "正文")} ${shortcut("←→", "翻页")}`,
-      (width) => `${shortcut("m", "信息")} ${sessionActions(width)}`,
-      () => (narrow ? "full" : "right"),
+      () => {
+        const c = page === "conversation";
+        return `${v.ink.title(c ? "正文" : "预览")} ${c ? v.shortcut("Esc", "预览") : v.shortcut("Enter", "正文")} ${v.shortcut("←→", "翻页")}`;
+      },
+      (w) => `${v.shortcut("m", "信息")} ${sessActs(w)}`,
+      () => (isNarrow() ? "full" : "right"),
       page === "conversation" ? recentPrompt : undefined,
     );
   function layout(force = false) {
-    narrow = terminal.columns < 100;
+    const narrow = isNarrow();
     const detail = page === "conversation";
     const key = `${terminal.columns}:${terminal.rows}:${narrow && detail}:${page}`;
     if (!force && layoutKey === key) return;
     layoutKey = key;
     const compact = terminal.rows < 14;
     filters.compact = compact;
+    const leftW = Math.max(1, Math.floor((terminal.columns - 1) * 0.4));
     const body = narrow
       ? detail
         ? previewFrame()
         : listFrame
-      : new HStack([
-          {
-            component: listFrame,
-            basis: Math.max(1, Math.floor((terminal.columns - 1) * 0.4)),
-            shrink: 0,
-            minSize: 1,
-          },
-          { component: previewFrame(), basis: 0, grow: 1, minSize: 1 },
-        ]);
-    const root: Component = new VStack([
-      {
-        component: compact ? compactSearch : searchFrame,
-        basis: compact ? 1 : 3,
-        shrink: 0,
-      },
-      {
-        component: filters,
-        basis: filters.height(terminal.columns),
-        shrink: 0,
-      },
-      { component: body, basis: 0, grow: 1, minSize: 1 },
-      { component: footer, basis: 1, shrink: 0 },
+      : new pt.HStack([ui.fixed(listFrame, leftW), ui.flex(previewFrame())]);
+    const root: pt.Component = new pt.VStack([
+      ui.fixed(compact ? compactSearch : searchFrame, compact ? 1 : 3),
+      ui.fixed(filters, filters.height(terminal.columns)),
+      ui.flex(body),
+      ui.fixed(footer),
     ]);
-    root.handleMouse = (event) => {
-      if (event.type !== "wheel") return undefined;
-      trace("wheel", {
-        pane: "outside",
-        left: left.scrollTop,
-        right: right.scrollTop,
-        meta: metaView?.scrollTop ?? 0,
-      });
+    root.handleMouse = (e) => {
+      if (e.type !== "wheel") return undefined;
+      wheelLog("outside");
       return { handled: true, render: false };
     };
     tui.setLayoutRoot(root);
@@ -534,16 +288,39 @@ export async function openTui(
   function ensureVisible() {
     if (!rows.length) return;
     const top = selected * 2;
-    const height = Math.max(1, left.viewportHeight);
+    const h = Math.max(1, left.viewportHeight);
     if (top < left.scrollTop) left.scrollTo(top);
-    else if (top + Math.min(2, height) > left.scrollTop + height)
-      left.scrollTo(top + Math.min(2, height) - height);
+    else if (top + Math.min(2, h) > left.scrollTop + h) left.scrollTo(top + Math.min(2, h) - h);
+  }
+  const previewWidth = () =>
+    Math.max(
+      1,
+      (isNarrow()
+        ? terminal.columns
+        : terminal.columns - Math.floor((terminal.columns - 1) * 0.4)) - 2,
+    );
+  const syncScroll = (seq: number, offset = 0, w = previewWidth()) => {
+    timeline.render(right.getContentWidth(w));
+    right.scrollTo(timeline.lineFor(seq) + offset);
+  };
+  function updateReadingLayout() {
+    const over =
+      (terminal.rows < 14 ? 1 : 3) +
+      filters.height(terminal.columns) +
+      3 +
+      (page === "conversation" ? 1 : 0);
+    right.updateLayout(
+      timeline.render(right.getContentWidth(previewWidth())).length,
+      Math.max(1, terminal.rows - over),
+      render,
+    );
   }
   async function loadPreview(
     row: SessionRow,
     from = 1,
     placement: "replace" | "append" | "prepend" = "replace",
   ) {
+    clearTimeout(previewTimer);
     const id = ++previewId;
     const cursor = placement === "append" ? pageCursor : undefined;
     previewSession = row.sessionId;
@@ -552,16 +329,13 @@ export async function openTui(
       pageFrom = from;
       pageCursor = undefined;
       pageHasNext = false;
-      timeline.hitSeq = undefined;
       timeline.compact = page === "preview";
-      timeline.placeholder(
-        page === "conversation" ? "正在读取完整对话…" : "正在读取预览…",
-      );
+      timeline.placeholder(page === "conversation" ? "正在读取完整对话…" : "正在读取预览…");
       right.scrollToStart();
     }
     render();
     try {
-      const result = await client.request(
+      const res = await host.client.request(
         page === "preview"
           ? { type: "preview", session: row.sessionId }
           : {
@@ -572,38 +346,28 @@ export async function openTui(
               full: true,
             },
       );
-      if (id !== previewId || exiting || suspended) return;
-      const anchor =
-        placement !== "replace" ? timeline.anchor(right.scrollTop) : undefined;
-      const messages = result.messages ?? [];
-      const previousLast = timeline.lastSeq;
+      if (id !== previewId || exiting || host.suspended) return;
+      const anchor = placement !== "replace" ? timeline.anchor(right.scrollTop) : undefined;
+      const msgs = res.messages ?? [];
+      const prevLast = timeline.lastSeq;
       timeline.set(
-        placement === "prepend"
-          ? messages.filter((item) => item.lastSeq < timeline.firstSeq)
-          : messages,
+        placement === "prepend" ? msgs.filter((m) => m.lastSeq < timeline.firstSeq) : msgs,
         placement,
       );
       if (placement !== "prepend") {
-        pageCursor = result.nextCursor;
+        pageCursor = res.nextCursor;
         pageHasNext = !!pageCursor;
-      } else if (timeline.lastSeq < previousLast) {
+      } else if (timeline.lastSeq < prevLast) {
         pageCursor = undefined;
         pageFrom = timeline.lastSeq + 1;
         pageHasNext = true;
       }
       updateReadingLayout();
-      if (anchor) {
-        timeline.render(right.getContentWidth(previewWidth()));
-        right.scrollTo(timeline.lineFor(anchor.seq) + anchor.offset);
-      }
-      trace("reading", {
-        first: timeline.firstSeq,
-        last: timeline.lastSeq,
-        more: pageHasNext,
-      });
-    } catch (error) {
-      if (id === previewId && !suspended && !exiting) {
-        timeline.placeholder(`读取失败：${(error as Error).message}`);
+      if (anchor) syncScroll(anchor.seq, anchor.offset);
+      trace("reading", { first: timeline.firstSeq, last: timeline.lastSeq, more: pageHasNext });
+    } catch (err) {
+      if (id === previewId && !host.suspended && !exiting) {
+        timeline.placeholder(`读取失败：${(err as Error).message}`);
         setMessage("读取失败，按 F5 刷新后重试");
       }
     } finally {
@@ -611,281 +375,160 @@ export async function openTui(
       render();
     }
   }
-  function previewWidth() {
-    return Math.max(
-      1,
-      (narrow
-        ? terminal.columns
-        : terminal.columns - Math.floor((terminal.columns - 1) * 0.4)) - 2,
-    );
-  }
-  function updateReadingLayout() {
-    const compact = terminal.rows < 14;
-    const height = Math.max(
-      1,
-      terminal.rows -
-        (compact ? 1 : 3) -
-        filters.height(terminal.columns) -
-        3 -
-        (page === "conversation" ? 1 : 0),
-    );
-    const view = right;
-    const content = timeline;
-    view.updateLayout(
-      content.render(view.getContentWidth(previewWidth())).length,
-      height,
-      render,
-    );
+  async function loadConv(
+    row: SessionRow,
+    from: number,
+    placement: "replace" | "append" | "prepend" = "replace",
+  ) {
+    const ver = previewId + 1;
+    await loadPreview(row, from, placement);
+    return previewId === ver && current()?.sessionId === row.sessionId && page === "conversation";
   }
   async function jumpToUserPrompt() {
     const row = current();
     const user = timeline.promptAt(right.scrollTop);
     if (!row || !user || page !== "conversation") return;
     leaveSearch();
-    const version = previewId + 1;
-    await loadPreview(row, user.seq);
-    if (
-      previewId !== version ||
-      current()?.sessionId !== row.sessionId ||
-      page !== "conversation"
-    )
-      return;
-    timeline.render(right.getContentWidth(previewWidth()));
-    right.scrollTo(timeline.lineFor(user.seq));
+    if (!(await loadConv(row, user.seq))) return;
+    syncScroll(user.seq);
     trace("jump", { seq: user.seq, top: right.scrollTop });
     render();
   }
-  async function flip(direction: number, lines?: number) {
+  async function flip(dir: number, lines?: number) {
     const row = current();
     if (!row || previewLoading) return;
     updateReadingLayout();
-    const view = activeView();
-    const rest = view.scrollBy(
-      direction * (lines ?? Math.max(1, view.viewportHeight - 2)),
-    );
-    if (
-      rest &&
-      page === "conversation" &&
-      ((rest > 0 && pageHasNext) || (rest < 0 && timeline.firstSeq > 1))
-    ) {
-      const version = previewId + 1;
-      await loadPreview(
-        { ...row, messageNumber: undefined },
-        rest < 0 ? Math.max(1, timeline.firstSeq - 24) : pageFrom,
-        rest < 0 ? "prepend" : "append",
-      );
+    const rest = right.scrollBy(dir * (lines ?? Math.max(1, right.viewportHeight - 2)));
+    const canPage =
+      page === "conversation" && ((rest > 0 && pageHasNext) || (rest < 0 && timeline.firstSeq > 1));
+    if (rest && canPage) {
+      const from = rest < 0 ? Math.max(1, timeline.firstSeq - 24) : pageFrom;
       if (
-        previewId !== version ||
-        current()?.sessionId !== row.sessionId ||
-        page !== "conversation"
+        !(await loadConv(
+          { ...row, messageNumber: undefined },
+          from,
+          rest < 0 ? "prepend" : "append",
+        ))
       )
         return;
       right.scrollBy(rest);
     }
     render();
-    trace("page", { direction, page, top: activeView().scrollTop, selected });
+    trace("page", { direction: dir, page, top: right.scrollTop, selected });
+  }
+  function resetPreview(empty: string, delayMs = 0) {
+    clearTimeout(previewTimer);
+    page = "preview";
+    layout();
+    const row = current();
+    if (!row) {
+      ++previewId;
+      previewSession = "";
+      return timeline.placeholder(empty);
+    }
+    if (delayMs <= 0) return void loadPreview(row);
+    previewSession = "";
+    previewTimer = setTimeout(() => {
+      if (
+        current()?.sessionId === row.sessionId &&
+        page === "preview" &&
+        !exiting &&
+        !host.suspended
+      )
+        void loadPreview(row);
+    }, delayMs);
   }
   function choose(next: number) {
-    const previous = current()?.sessionId;
+    const prev = current()?.sessionId;
     selected = Math.max(0, Math.min(rows.length - 1, next));
     ensureVisible();
-    if (
-      current()?.sessionId !== previous ||
-      previewSession !== current()?.sessionId
-    ) {
-      page = "preview";
-      layout();
-      if (current()) void loadPreview(current()!);
-      else {
-        ++previewId;
-        previewSession = "";
-        timeline.placeholder("选择一个会话，查看预览");
-      }
-    }
+    if (current()?.sessionId !== prev || previewSession !== current()?.sessionId)
+      resetPreview("选择一个会话，查看预览", 40);
     render();
   }
-  function connect() {
-    client = new TuiClient(cfg);
+  function bindClient(client: TuiClient) {
+    host.client = client;
     client.onAgents = (names) => {
-      filters.agents =
-        agent && !names.includes(agent) ? [agent, ...names] : names;
+      filters.agents = agent && !names.includes(agent) ? [agent, ...names] : names;
       render();
     };
-    client.onSearch = (response) => {
-      if (response.id !== queryId || suspended || exiting) return;
-      const sameQuery = appliedId === response.id;
+    client.onSearch = (res) => {
+      if (res.id !== queryId || host.suspended || exiting) return;
+      const same = appliedId === res.id;
       const old = current();
-      rows = response.rows;
+      rows = res.rows;
       if (
-        sameQuery &&
+        same &&
         old &&
-        !rows.some((row) => row.sessionId === old.sessionId) &&
-        page === "conversation"
+        page === "conversation" &&
+        !rows.some((r) => r.sessionId === old.sessionId)
       )
         rows = [old, ...rows];
-      const found = old
-        ? rows.findIndex((row) => row.sessionId === old.sessionId)
-        : -1;
-      selected = sameQuery && found >= 0 ? found : 0;
-      trace("results", {
-        id: response.id,
-        phase: response.phase,
-        count: rows.length,
-        ms: response.ms,
-        selected,
-      });
-      appliedId = response.id;
+      const idx = old ? rows.findIndex((r) => r.sessionId === old.sessionId) : -1;
+      selected = same && idx >= 0 ? idx : 0;
+      trace("results", { id: res.id, phase: res.phase, count: rows.length, ms: res.ms, selected });
+      appliedId = res.id;
       ensureVisible();
-      busy = response.phase === "keyword" && cfg.embedding.enabled;
-      resultStats = `${rows.length} 条${response.phase === "recent" ? "最近会话" : response.phase === "keyword" ? "关键词结果" : "搜索结果"} · ${Math.round(response.ms)} ms`;
-      summary = `${resultStats}${busy ? " · 正在补充语义结果…" : ""}${response.warnings?.length ? " · 语义不可用，已保留关键词结果" : ""}`;
+      setBusy(res.phase === "keyword" && cfg.embedding.enabled);
+      const kind =
+        res.phase === "recent" ? "最近会话" : res.phase === "keyword" ? "关键词结果" : "搜索结果";
+      stats = `${rows.length} 条${kind} · ${Math.round(res.ms)} ms`;
+      summary = `${stats}${busy ? " · 正在补充语义结果…" : ""}${res.warnings?.length ? " · 语义不可用，已保留关键词结果" : ""}`;
       setMessage(summary);
-      if (
-        current() &&
-        (!sameQuery || previewSession !== current()!.sessionId)
-      ) {
-        page = "preview";
-        layout();
-        void loadPreview(current()!);
-      } else if (!current()) {
-        page = "preview";
-        layout();
-        ++previewId;
-        previewSession = "";
-        timeline.placeholder(
-          scope === "cwd"
-            ? "当前目录没有结果，按 d 切换目录范围"
-            : "没有结果，试试其他关键词",
-        );
-      }
+      const empty =
+        scope === "cwd" ? "当前目录没有结果，按 d 切换目录范围" : "没有结果，试试其他关键词";
+      if (!current() || !same || previewSession !== current()!.sessionId) resetPreview(empty);
       render();
     };
-    client.onError = (error, id) => {
-      if (exiting || suspended || (id !== undefined && id !== queryId)) return;
-      busy = false;
-      setMessage(error);
+    client.onError = (err, id) => {
+      if (exiting || host.suspended || (id !== undefined && id !== queryId)) return;
+      setBusy(false);
+      setMessage(err);
     };
   }
   function search(immediate = false) {
     clearTimeout(debounce);
-    client.cancel();
-    queryId = client.nextId();
+    host.client.cancel();
+    queryId = host.client.nextId();
     trace("query", { id: queryId });
-    busy = true;
+    setBusy(true);
     setMessage("等待搜索…");
-    const launch = () => client.search(queryId, query());
-    if (immediate || !input.getValue().trim()) launch();
+    const q: Query = {
+      query: input.getValue().trim(),
+      cwd: process.cwd(),
+      scope,
+      agent,
+      sources: SOURCES[sourceIndex] ? [SOURCES[sourceIndex]!] : undefined,
+      ops: false,
+    };
+    const launch = () => host.client.search(queryId, q, immediate);
+    if (immediate || !q.query) launch();
     else debounce = setTimeout(launch, 150);
   }
   function closeMenu() {
     overlay?.hide();
-    overlay = undefined;
-    menuKind = undefined;
-    metaView = undefined;
+    overlay = menuKind = metaView = undefined;
     tui.setFocus(mode === "search" ? input : passive);
     render();
   }
-  const actions: { label: string; key: string; action: Action }[] = [
-    { label: "编辑搜索", key: "/", action: "search" },
-    { label: "恢复选中会话", key: "r", action: "resume" },
-    { label: "复制完整恢复命令", key: "c", action: "copy" },
-    { label: "切换目录范围", key: "d", action: "directory" },
-    { label: "切换会话来源", key: "s", action: "source" },
-    { label: "切换具名代理", key: "a", action: "agent" },
-    { label: "刷新索引快照", key: "F5", action: "refresh" },
-    { label: "查看元信息与源文件", key: "m", action: "info" },
-    { label: "退出 sess", key: "Ctrl+C", action: "quit" },
-  ];
   function showMenu() {
     closeMenu();
     menuKind = "help";
     menuIndex = 0;
-    let menuStart = 0;
-    const menu: Component = {
-      capturesViewportInput: true,
-      invalidate() {},
-      handleMouse(event) {
-        if (event.type === "wheel") return { handled: true };
-        if (event.button !== "left") return undefined;
-        if (event.type === "click") {
-          const index = menuStart + event.y - 3;
-          const line = safe(
-            menu.render(Math.min(62, terminal.columns))[event.y] ?? "",
-          );
-          if (
-            index >= menuStart &&
-            index < actions.length &&
-            line.includes("[")
-          )
-            void perform(actions[index].action);
-          else if (line.includes("执行 [Enter]")) {
-            if (event.x < visibleWidth("│执行 [Enter] "))
-              void perform(actions[menuIndex].action);
-            else closeMenu();
-          } else if (line.includes("搜索 [/]")) {
-            if (event.x < visibleWidth("│搜索 [/] ")) void perform("search");
-            else closeMenu();
-          }
-        }
-        return { handled: true };
-      },
-      render(width) {
-        const content = actions.map((action) =>
-          shortcut(action.key, action.label),
-        );
-        const line = (text: string) =>
-          ink.border("│") + fit(text, Math.max(0, width - 2)) + ink.border("│");
-        const available = Math.max(1, Math.floor(terminal.rows * 0.95) - 6);
-        const start = Math.max(
-          0,
-          Math.min(
-            menuIndex - Math.floor(available / 2),
-            content.length - available,
-          ),
-        );
-        menuStart = start;
-        return [
-          paneEdge(width),
-          line(`  ${ink.title("帮助与操作")}`),
-          line(""),
-          ...content
-            .slice(start, start + available)
-            .map((text, index) =>
-              line(
-                index + start === menuIndex
-                  ? ink.selected(fit(` ▸ ${text}`, width - 2))
-                  : `   ${text}`,
-              ),
-            ),
-          line(""),
-          line(`${shortcut("Enter", "执行")} ${shortcut("Esc", "返回")}`),
-          ...(terminal.rows > 24
-            ? [
-                line(""),
-                line(
-                  `${shortcut("/", "搜索")} · ${shortcut("Esc", "返回")} · PgUp/PgDn 滚动`,
-                ),
-                line(ink.muted(" ↑↓ 预览切换会话／正文滚动 · ←→ 翻页")),
-              ]
-            : []),
-          paneEdge(width, "", true),
-        ];
-      },
-    };
+    const menu = ui.helpOverlay(
+      () => terminal.rows,
+      ACTIONS,
+      () => menuIndex,
+      (a) => void perform(a),
+      closeMenu,
+    );
     overlay = tui.showOverlay(menu, { width: 62, maxHeight: "95%", margin: 0 });
     render();
   }
   async function getInfo(): Promise<SessionMetadata | undefined> {
     const row = current();
-    if (!row) {
-      setMessage("先选择一个会话");
-      return;
-    }
-    const result = await client.request({
-      type: "info",
-      session: row.sessionId,
-    });
-    return result.info;
+    if (!row) return void setMessage("先选择一个会话");
+    return (await host.client.request({ type: "info", session: row.sessionId })).info;
   }
   async function showInfo() {
     const id = previewId;
@@ -894,45 +537,9 @@ export async function openTui(
     closeMenu();
     leaveSearch();
     menuKind = "meta";
-    const text = new Markdown(metadataText(info), 1, 0, markdownTheme);
-    metaView = new ScrollView(text, scrollbar);
-    independentWheel(metaView, "meta");
-    const view = metaView;
-    const modal = actionLine(
-      (width) => {
-        const height = Math.max(3, Math.floor(terminal.rows * 0.85));
-        const lines = text.render(Math.max(1, width - 2));
-        view.updateLayout(lines.length, height - 2, render);
-        return [
-          paneEdge(
-            width,
-            `${ink.title("会话元信息")} ${shortcut("Esc", "关闭")}`,
-          ),
-          ...Array.from(
-            { length: height - 2 },
-            (_, i) =>
-              ink.border("│") +
-              fit(lines[view.scrollTop + i] ?? "", Math.max(0, width - 2)) +
-              ink.border("│"),
-          ),
-          paneEdge(width, shortcut("←→", "翻页"), true),
-        ];
-      },
-      (direction) => {
-        view.scrollBy(direction * Math.max(1, view.viewportHeight - 2));
-        render();
-      },
-    );
-    modal.capturesViewportInput = true;
-    const click = modal.handleMouse!;
-    modal.handleMouse = (event) => {
-      if (event.type === "wheel") {
-        view.scrollBy(event.wheelDelta ?? 0);
-        render();
-        return { handled: true };
-      }
-      return click(event) ?? { handled: true };
-    };
+    const { modal, view } = ui.metaOverlay(() => terminal.rows, info, render, closeMenu);
+    metaView = view;
+    bindWheel(view, "meta");
     overlay = tui.showOverlay(modal, {
       width: Math.min(90, terminal.columns),
       maxHeight: "95%",
@@ -941,190 +548,113 @@ export async function openTui(
     trace("meta", { session: info.sessionId });
     render();
   }
-  async function openConversation() {
-    if (!current() || page === "conversation") return;
-    leaveSearch();
-    page = "conversation";
-    layout();
-    await loadPreview(current()!);
-  }
-  async function closeConversation() {
-    if (page !== "conversation") return;
-    page = "preview";
+  async function setPage(next: "preview" | "conversation") {
+    if (page === next || (next === "conversation" && !current())) return;
+    if (next === "conversation") leaveSearch();
+    page = next;
     layout();
     if (current()) await loadPreview(current()!);
   }
   async function handoff(info: SessionMetadata) {
-    if (!info.resume) {
-      setMessage(
-        info.resumeUnavailableReason ?? "源会话不可用，请按 m 查看元信息",
-      );
-      return;
-    }
-    suspended = true;
-    clearTimeout(debounce);
-    client.cancel();
-    const reloadPreview = previewLoading;
+    if (!info.resume)
+      return setMessage(info.resumeUnavailableReason ?? "源会话不可用，请按 m 查看元信息");
+    host.suspended = true;
+    clearTimers();
+    host.client.cancel();
+    const reload = previewLoading;
     previewLoading = false;
     ++previewId;
-    const resume = info.resume;
-    const ignoreInterrupt = () => {};
-    process.on("SIGINT", ignoreInterrupt);
+    const noop = () => {};
+    process.on("SIGINT", noop);
     try {
-      await client.close();
+      await host.client.close();
       tui.stop({ preserveScreen: true });
-      if (terminateAfterChild) return;
-      await new Promise<void>((resolve) => {
-        const child = spawn(resume.argv[0], resume.argv.slice(1), {
-          cwd: resume.cwd || process.cwd(),
-          env: resumeEnvironment(process.env),
-          stdio: "inherit",
-          shell: false,
-        });
-        activeChild = child;
-        child.once("error", (error) => {
-          message = `启动失败：${error.message}`;
-          resolve();
-        });
-        child.once("exit", (code, signal) => {
-          message = signal
-            ? `会话已退出 (${signal})`
-            : code
-              ? `会话已退出 (${code})`
-              : "已返回 sess，搜索与阅读位置已保留";
-          resolve();
-        });
-      });
+      if (host.terminateAfter) return;
+      message = await runResumeChild(info.resume, (c) => (host.child = c));
     } finally {
-      activeChild = undefined;
-      process.off("SIGINT", ignoreInterrupt);
-      if (terminateAfterChild) {
-        suspended = false;
-        await quit();
-      } else if (!exiting) {
-        connect();
-        suspended = false;
-        busy = false;
+      host.child = undefined;
+      process.off("SIGINT", noop);
+      host.suspended = false;
+      if (host.terminateAfter) quit();
+      else if (!exiting) {
+        bindClient(new TuiClient(cfg));
         tui.start();
         tui.setFocus(mode === "search" ? input : passive);
         layout(true);
-        if (reloadPreview && current()) void loadPreview(current()!);
+        if (reload && current()) void loadPreview(current()!);
         render();
       }
     }
   }
   async function perform(action: Action) {
     closeMenu();
-    if (actionBusy || exiting || suspended) return;
-    if (action === "search") {
-      setMode("search");
-      return;
-    }
+    if (actionBusy || exiting || host.suspended) return;
+    if (action === "search") return setMode("search");
+    if (action === "quit") return quit();
     const group = ["directory", "source", "agent"].indexOf(action);
     if (group >= 0) {
       leaveSearch();
-      filters.cycle(group);
-      return;
-    }
-    if (action === "quit") {
-      await quit();
-      return;
+      return filters.cycle(group);
     }
     actionBusy = true;
     try {
       if (action === "refresh") {
-        await client.close();
-        connect();
+        await host.client.close();
+        bindClient(new TuiClient(cfg));
         previewSession = "";
         appliedId = -1;
         search(true);
       } else if (action === "info") await showInfo();
       else {
         const target = current()?.sessionId;
-        setMessage(
-          action === "resume" ? "正在检查恢复信息…" : "正在复制恢复命令…",
-        );
+        setMessage(action === "resume" ? "正在检查恢复信息…" : "正在复制恢复命令…");
         const info = await getInfo();
         if (!info || exiting) return;
-        if (current()?.sessionId !== target) {
-          setMessage("选择已改变，请在目标会话上再次执行操作");
-          return;
-        }
-        if (!info.resume) {
-          setMessage(
-            info.resumeUnavailableReason ?? "来源不可用，按 m 查看源文件信息",
-          );
-          return;
-        }
+        if (current()?.sessionId !== target)
+          return setMessage("选择已改变，请在目标会话上再次执行操作");
+        if (!info.resume)
+          return setMessage(info.resumeUnavailableReason ?? "来源不可用，按 m 查看源文件信息");
         if (action === "resume") await handoff(info);
         else {
           const route = await copyCommand(info.resume.command);
           setMessage(
-            route === "local"
-              ? "已复制完整恢复命令"
-              : "已发送终端剪贴板请求；是否接收由终端决定",
+            route === "local" ? "已复制完整恢复命令" : "已发送终端剪贴板请求；是否接收由终端决定",
             true,
           );
         }
       }
-    } catch (error) {
-      setMessage((error as Error).message);
+    } catch (err) {
+      onErr(err);
     } finally {
       actionBusy = false;
       render();
     }
   }
-  async function quit() {
+  function quit() {
     if (exiting) return;
     exiting = true;
     ++previewId;
-    clearTimeout(debounce);
-    clearTimeout(noticeTimer);
-    clearInterval(animation);
+    clearTimers();
     closeMenu();
-    tui.stop({ preserveScreen: true });
-    process.stdout.off("resize", resized);
-    process.off("SIGTERM", terminate);
-    process.off("SIGINT", interrupt);
-    await client?.close();
-    process.stdin.pause();
-    completed();
+    finish();
   }
+  host.quit = quit;
   function resized() {
     trace("resize", { columns: terminal.columns, rows: terminal.rows });
     const anchor = timeline.anchor(right.scrollTop);
-    const oldWidth = currentPreviewWidth;
+    const old = previewCols;
     layout();
-    currentPreviewWidth = previewWidth();
-    if (anchor && oldWidth !== currentPreviewWidth) {
-      timeline.render(right.getContentWidth(currentPreviewWidth));
-      right.scrollTo(timeline.lineFor(anchor.seq) + anchor.offset);
-    }
+    previewCols = previewWidth();
+    if (anchor && old !== previewCols) syncScroll(anchor.seq, anchor.offset, previewCols);
     render();
     setTimeout(() => {
       ensureVisible();
       render();
     }, 30);
   }
-  function terminate() {
-    if (suspended) {
-      terminateAfterChild = true;
-      activeChild?.kill("SIGTERM");
-    } else void quit();
-  }
-  function interrupt() {
-    if (!suspended) void quit();
-  }
-  const animation = setInterval(() => {
-    if (busy && !exiting && !suspended) {
-      tick++;
-      render();
-    }
-  }, 120);
-  tui.addInputListener((data) => {
-    if (suspended || exiting) return { consume: true };
-    const key = (name: Parameters<typeof matchesKey>[1]) =>
-      matchesKey(data, name);
+  function handleKey(data: string) {
+    if (host.suspended || exiting) return;
+    const k = (n: KeyName) => pt.matchesKey(data, n);
     // Bracketed paste is text even if it contains shortcut-like bytes.
     if (data.includes("\x1b[200~")) pasting = true;
     if (pasting) {
@@ -1134,62 +664,28 @@ export async function openTui(
         if (before !== input.getValue()) search();
       }
       if (data.includes("\x1b[201~")) pasting = false;
-      render();
-      return { consume: true };
+      return render();
     }
-    if (key("ctrl+c")) {
-      void quit();
-      return { consume: true };
-    }
+    if (k("ctrl+c")) return quit();
     if (menuKind === "meta") {
-      if (key("escape") || data === "m") closeMenu();
-      else if (key("up") || key("down")) metaView?.scrollBy(key("up") ? -1 : 1);
-      else if (key("left") || key("right") || key("pageUp") || key("pageDown"))
-        metaView?.scrollBy(
-          (key("left") || key("pageUp") ? -1 : 1) *
-            Math.max(1, (metaView?.viewportHeight ?? 2) - 2),
-        );
-      else if (key("home")) metaView?.scrollToStart();
-      else if (key("end")) metaView?.scrollToEnd();
-      render();
-      return { consume: true };
+      if (k("escape") || data === "m") closeMenu();
+      else if (metaView) ui.handleScrollKey(data, metaView);
+      return render();
     }
     if (menuKind) {
-      const count = actions.length;
-      if (key("escape") || key("f1") || key("ctrl+p")) closeMenu();
-      else if (key("up") || key("down")) {
-        menuIndex = (menuIndex + (key("up") ? -1 : 1) + count) % count;
+      if (k("escape") || k("f1") || k("ctrl+p")) closeMenu();
+      else if (k("up") || k("down")) {
+        menuIndex = (menuIndex + (k("up") ? -1 : 1) + ACTIONS.length) % ACTIONS.length;
         render();
-      } else if (key("enter")) void perform(actions[menuIndex].action);
-      return { consume: true };
+      } else if (k("enter")) void perform(ACTIONS[menuIndex][0]);
+      return;
     }
-    if (key("f1") || key("ctrl+p")) {
-      showMenu();
-      return { consume: true };
-    }
-    for (const [name, action] of [
-      ["f2", "resume"],
-      ["f3", "copy"],
-      ["f4", "directory"],
-      ["f5", "refresh"],
-    ] as const) {
-      if (key(name)) {
-        void perform(action);
-        return { consume: true };
-      }
-    }
-    if (key("tab") || key("shift+tab")) return { consume: true };
-    if (key("escape")) {
-      if (mode === "search") leaveSearch();
-      else void closeConversation();
-      return { consume: true };
-    }
-    if (data === "/" && mode !== "search") {
-      setMode("search");
-      return { consume: true };
-    }
+    if (k("f1") || k("ctrl+p")) return showMenu();
+    for (const a of FN_KEYS) if (k(a[4] as KeyName)) return void perform(a[0]);
+    if (k("tab") || k("shift+tab")) return;
+    if (k("escape")) return mode === "search" ? leaveSearch() : void setPage("preview");
     if (mode === "search") {
-      if (key("enter")) {
+      if (k("enter")) {
         search(true);
         setMode("list");
       } else {
@@ -1198,72 +694,67 @@ export async function openTui(
         if (input.getValue() !== before) search();
         render();
       }
-      return { consume: true };
+      return;
     }
-    const group = ["d", "s", "a"].indexOf(data);
-    if (group >= 0) {
-      filters.cycle(group);
-      return { consume: true };
-    }
-    if (data === "m") {
-      void perform("info");
-      return { consume: true };
-    }
-    if (data === "c" || data === "r") {
-      void perform(data === "r" ? "resume" : "copy");
-      return { consume: true };
-    }
-    if (key("up") || key("down")) {
-      const direction = key("up") ? -1 : 1;
-      if (page === "conversation")
-        void flip(direction, 1).catch((error) => setMessage(error.message));
-      else choose(selected + direction);
-      return { consume: true };
-    }
-    if (
-      key("left") ||
-      key("right") ||
-      key("pageUp") ||
-      key("pageDown") ||
-      data === "[" ||
-      data === "]"
-    ) {
-      void flip(key("left") || key("pageUp") || data === "[" ? -1 : 1).catch(
-        (error) => setMessage(error.message),
-      );
-      return { consume: true };
-    }
-    if (key("enter")) {
-      void openConversation().catch((error) => setMessage(error.message));
-      return { consume: true };
-    }
-    if (key("home")) right.scrollToStart();
-    else if (key("end")) right.scrollToEnd();
+    const charAct = BY_CHAR.get(data);
+    if (charAct) return void perform(charAct);
+    const line = (d: -1 | 1) =>
+      page === "conversation" ? void flip(d, 1).catch(onErr) : choose(selected + d);
+    const scrolled = ui.handleScrollKey(
+      data,
+      {
+        line,
+        page: (d) => void flip(d).catch(onErr),
+        start: () => right.scrollToStart(),
+        end: () => right.scrollToEnd(),
+      },
+      true,
+    );
+    if (!scrolled && k("enter")) return void setPage("conversation").catch(onErr);
     render();
+  }
+  tui.addInputListener((data) => {
+    handleKey(data);
     return { consume: true };
   });
-  const inputMouse = input.handleMouse.bind(input);
-  input.handleMouse = (event) => {
-    if (event.type === "press" || event.type === "click") setMode("search");
-    return inputMouse(event);
-  };
-  timeline.handleMouse = (event) => {
-    if (event.type === "press") leaveSearch();
+  timeline.handleMouse = (e) => {
+    if (e.type === "press") leaveSearch();
     return undefined;
   };
   process.stdout.on("resize", resized);
-  process.on("SIGTERM", terminate);
-  process.on("SIGINT", interrupt);
+  bindClient(host.client);
+  layout(true);
+  previewCols = previewWidth();
+  tui.start();
+  trace("started", { pid: process.pid });
+  tui.setFocus(passive);
+  search(true);
+  return async () => {
+    exiting = true;
+    ++previewId;
+    clearTimers();
+    process.stdout.off("resize", resized);
+    await host.client.close();
+  };
+}
+
+export async function openTui(cfg: Config, initial = "", _all?: boolean): Promise<void> {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error(TTY_ERR);
+  // Start the worker thread immediately so index opening overlaps TUI setup.
+  const host: Host = { client: new TuiClient(cfg), suspended: false, terminateAfter: false };
+  const onSigint = () => {
+    if (!host.suspended) host.quit?.();
+  };
+  const onSigterm = () => {
+    if (!host.suspended) return host.quit?.();
+    host.terminateAfter = true;
+    host.child?.kill("SIGTERM");
+  };
   try {
-    connect();
-    layout(true);
-    currentPreviewWidth = previewWidth();
-    tui.start();
-    trace("started", { pid: process.pid });
-    tui.setFocus(passive);
-    search(true);
-    await done;
+    await runTui({ ttyError: TTY_ERR, preserveScreen: true, onSigint, onSigterm }, (ctx) =>
+      mountApp(cfg, initial, host, ctx),
+    );
   } finally {
-    if (!exiting) await quit();
+    await host.client.close();
   }
 }

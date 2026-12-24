@@ -294,7 +294,7 @@ export function searchResultBlock(
   attributes: Record<string, string | number | undefined>,
   body: string,
 ): string {
-  const escape = (text: string) =>
+  const escapeXml = (text: string) =>
     text
       .replace(
         /[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]|[\ud800-\udfff]/gu,
@@ -307,10 +307,10 @@ export function searchResultBlock(
     .filter(([, value]) => value !== undefined && value !== "")
     .map(
       ([key, value]) =>
-        `${key}="${escape(String(value)).replaceAll('"', "&quot;").replaceAll("\r", "&#13;").replaceAll("\n", "&#10;").replaceAll("\t", "&#9;")}"`,
+        `${key}="${escapeXml(String(value)).replaceAll('"', "&quot;").replaceAll("\r", "&#13;").replaceAll("\n", "&#10;").replaceAll("\t", "&#9;")}"`,
     )
     .join(" ");
-  return `<result ${attrs}>\n${escape(body)}\n</result>`;
+  return `<result ${attrs}>\n${escapeXml(body)}\n</result>`;
 }
 
 export function shellQuote(value: string): string {
